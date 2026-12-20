@@ -1,0 +1,43 @@
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.pool import NullPool
+
+from tests.guard import checked_url, endpoint
+
+
+@pytest.fixture(scope="session")
+def test_url():
+    try:
+        return checked_url()
+    except ValueError as error:
+        pytest.fail(str(error), pytrace=False)
+
+
+@pytest.fixture
+def isolated_db(test_url):
+    schema = f"test_{uuid4().hex}"
+    engine = create_engine(
+        test_url,
+        poolclass=NullPool,
+        connect_args={"connect_timeout": 8, "options": "-c search_path=pg_catalog"},
+    )
+    with engine.connect() as conn:
+        with conn.begin():
+            identity = conn.execute(
+                text(
+                    "SELECT current_database(), current_user, "
+                    "current_setting('neon.endpoint_id', true)"
+                )
+            ).one()
+            if identity != ("docuverify", "docuverify_test", endpoint(test_url)):
+                pytest.fail("Unexpected test database, user or Neon endpoint")
+            conn.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+        try:
+            with conn.begin():
+                conn.exec_driver_sql(f'SET LOCAL search_path TO "{schema}", pg_catalog')
+                yield conn, schema
+        finally:
+            with conn.begin():
+                conn.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
