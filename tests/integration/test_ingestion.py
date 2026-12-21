@@ -110,15 +110,34 @@ def test_failure_retry_and_attempt_limit(runtime):
     doc = UUID(
         upload(client, pdf_bytes(encrypted=True), "private.pdf").json()["results"][0]["document_id"]
     )
-    for attempt in range(1, 4):
-        job = execute(engine, config, doc)
-        assert job.status == "failed" and job.attempts == attempt
-        assert job.error == "Encrypted PDFs are not supported"
-        status = client.get(f"/api/v1/documents/{doc}/status").json()
-        assert status["status"] == "failed" and status["job"]["attempts"] == attempt
-        response = client.post(f"/api/v1/documents/{doc}/retry")
-        assert response.status_code == (202 if attempt < 3 else 409)
-    assert job_for(engine, doc).attempts == 3
+    # Exhaust attempts via automatic stale recovery before testing manual retry.
+    for attempt in range(1, 3):
+        job = job_for(engine, doc)
+        assert claim(engine, job.id, job.rq_job_id)
+        with engine.begin() as conn:
+            conn.execute(
+                update(ProcessingJob)
+                .where(ProcessingJob.id == job.id)
+                .values(heartbeat_at=now() - timedelta(seconds=301))
+            )
+        assert requeue_stale(engine, config) == 1
+        assert job_for(engine, doc).attempts == attempt
+    job = execute(engine, config, doc)
+    assert job.status == "failed" and job.attempts == 3
+    assert job.error == "Encrypted PDFs are not supported"
+    status = client.get(f"/api/v1/documents/{doc}/status").json()
+    assert status["status"] == "failed" and status["job"]["attempts"] == 3
+    # Automatic recovery must keep the attempt cap on exhausted jobs.
+    with engine.begin() as conn:
+        conn.execute(
+            update(ProcessingJob)
+            .where(ProcessingJob.document_id == doc)
+            .values(status="running", heartbeat_at=now() - timedelta(seconds=301))
+        )
+    assert requeue_stale(engine, config) == 0
+    assert job_for(engine, doc).status == "failed"
+    assert client.post(f"/api/v1/documents/{doc}/retry").status_code == 202
+    assert job_for(engine, doc).attempts == 0
 
 
 def test_claiming_heartbeat_stale_and_fencing(runtime):
@@ -167,7 +186,9 @@ def test_stale_exhaustion_and_parallel_retry(runtime):
         )
     assert requeue_stale(engine, config) == 0
     assert job_for(engine, doc).status == "failed"
-    assert client.post(f"/api/v1/documents/{doc}/retry").status_code == 409
+    retry = client.post(f"/api/v1/documents/{doc}/retry")
+    assert retry.status_code == 202
+    assert job_for(engine, doc).attempts == 0
 
 
 def test_stalled_worker_cannot_overwrite_new_attempt(runtime, monkeypatch):
@@ -262,3 +283,128 @@ def test_http_request_boundaries(runtime):
     with Session(engine) as session:
         assert session.scalar(select(func.count()).select_from(Document)) == 0
     assert not list(config.storage_root.rglob("*.part"))
+
+
+def test_cp1252_semicolon_ragged_csv_ingestion(runtime):
+    engine, config, client = runtime
+    data = "Bank Export\n\ndate;desc;amount\n2026-01-01;Café;12,50€\nTotal\n".encode("cp1252")
+    response = upload(client, data, "bank_export.csv")
+    assert response.status_code == 202
+    doc = UUID(response.json()["results"][0]["document_id"])
+    job = execute(engine, config, doc)
+    assert job.status == "completed" and job.pages_done == 1
+    assert client.get(f"/api/v1/documents/{doc}").json()["status"] == "inspected"
+    assert client.get(f"/api/v1/documents/{doc}/pages").json()["total"] == 1
+
+
+def test_late_cp1252_csv_ingestion(runtime):
+    engine, config, client = runtime
+    data = b"a,b\n" + b"1,2\n" * 2600 + b"caf\xe9,3\n"
+    response = upload(client, data, "late_cp1252.csv")
+    assert response.status_code == 202
+    doc = UUID(response.json()["results"][0]["document_id"])
+    job = execute(engine, config, doc)
+    assert job.status == "completed" and job.pages_done == 1
+    assert client.get(f"/api/v1/documents/{doc}").json()["status"] == "inspected"
+    assert client.get(f"/api/v1/documents/{doc}/pages").json()["total"] == 1
+
+
+def test_manual_retry_resets_exhausted_and_stale_jobs(runtime, monkeypatch):
+    from app.services.inspection import inspect_file as real_inspect
+    from app.services.storage import IngestionError
+
+    engine, config, client = runtime
+    doc = UUID(upload(client).json()["results"][0]["document_id"])
+    fail = True
+
+    def flaky_inspect(*args):
+        if fail:
+            raise IngestionError("Transient inspection failure")
+        return real_inspect(*args)
+
+    monkeypatch.setattr("app.workers.inspection.inspect_file", flaky_inspect)
+    for _ in range(2):
+        job = job_for(engine, doc)
+        assert claim(engine, job.id, job.rq_job_id)
+        with engine.begin() as conn:
+            conn.execute(
+                update(ProcessingJob)
+                .where(ProcessingJob.id == job.id)
+                .values(heartbeat_at=now() - timedelta(seconds=301))
+            )
+        assert requeue_stale(engine, config) == 1
+    exhausted = execute(engine, config, doc)
+    assert exhausted.attempts == 3 and exhausted.status == "failed"
+    old_token = exhausted.rq_job_id
+
+    # Manual retry on exhausted job resets attempts to 0 and clears errors.
+    retry = client.post(f"/api/v1/documents/{doc}/retry")
+    assert retry.status_code == 202
+    reset_job = job_for(engine, doc)
+    assert reset_job.attempts == 0 and reset_job.status == "queued"
+    assert reset_job.error is None and reset_job.finished_at is None
+    assert reset_job.rq_job_id != old_token
+
+    # Old-token message after retry must be a no-op.
+    run_inspection(engine, config, reset_job.id, old_token)
+    assert job_for(engine, doc).status == "queued" and job_for(engine, doc).attempts == 0
+
+    fail = False
+    completed = execute(engine, config, doc)
+    assert completed.status == "completed" and completed.attempts == 1
+    assert client.post(f"/api/v1/documents/{doc}/retry").status_code == 409
+
+    # Stale-running manual retry resets attempts to 0 and completes.
+    doc2 = UUID(upload(client, b"x;y\n1;2\n", "stale.csv").json()["results"][0]["document_id"])
+    stale_job = job_for(engine, doc2)
+    assert claim(engine, stale_job.id, stale_job.rq_job_id)
+    assert client.post(f"/api/v1/documents/{doc2}/retry").status_code == 409
+    with engine.begin() as conn:
+        conn.execute(
+            update(ProcessingJob)
+            .where(ProcessingJob.id == stale_job.id)
+            .values(attempts=2, heartbeat_at=now() - timedelta(seconds=301))
+        )
+    assert client.post(f"/api/v1/documents/{doc2}/retry").status_code == 202
+    reset2 = job_for(engine, doc2)
+    assert reset2.attempts == 0 and reset2.status == "queued"
+    assert execute(engine, config, doc2).status == "completed"
+    assert job_for(engine, doc2).attempts == 1
+
+
+def test_owner_only_encrypted_pdf_fails_inspection(runtime):
+    engine, config, client = runtime
+    data = pdf_bytes(encrypted=True, user_password="")
+    response = upload(client, data, "owner-protected.pdf")
+    assert response.status_code == 202
+    doc = UUID(response.json()["results"][0]["document_id"])
+    job = execute(engine, config, doc)
+    assert job.status == "failed"
+    assert job.error == "Encrypted PDFs are not supported"
+    assert client.get(f"/api/v1/documents/{doc}").json()["status"] == "failed"
+    assert client.get(f"/api/v1/documents/{doc}/pages").json()["total"] == 0
+
+
+def test_manual_retry_fences_old_token_before_recovery(runtime, monkeypatch):
+    engine, config, client = runtime
+    doc = UUID(upload(client).json()["results"][0]["document_id"])
+    old = job_for(engine, doc)
+    assert claim(engine, old.id, old.rq_job_id)
+    with engine.begin() as conn:
+        conn.execute(
+            update(ProcessingJob)
+            .where(ProcessingJob.id == old.id)
+            .values(heartbeat_at=now() - timedelta(seconds=301))
+        )
+
+    def recovery_after_reset(*args):
+        # Simulate delivery of an old RQ message before redispatch.
+        assert claim(engine, old.id, old.rq_job_id) is None
+        reset = job_for(engine, doc)
+        assert reset.status == "queued" and reset.attempts == 0
+        assert reset.rq_job_id != old.rq_job_id
+        return requeue_stale(*args)
+
+    monkeypatch.setattr("app.services.jobs.requeue_stale", recovery_after_reset)
+    assert client.post(f"/api/v1/documents/{doc}/retry").status_code == 202
+    assert execute(engine, config, doc).status == "completed"

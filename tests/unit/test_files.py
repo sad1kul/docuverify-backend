@@ -11,6 +11,7 @@ from app.core.config import Settings
 from app.services.inspection import inspect_file
 from app.services.storage import (
     IngestionError,
+    detect_csv,
     display_name,
     file_type,
     receive_files,
@@ -48,14 +49,72 @@ def test_supported_formats(kind, config, tmp_path):
         ("tiff", b"II*\x00broken"),
         ("xlsx", b"PK\x03\x04broken"),
         ("xls", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1broken"),
-        ("csv", b"a,b\n1,2,3\n"),
-        ("csv", b'a,b\n"unterminated,2\n'),
-        ("csv", b"a,b\n\xff,2\n"),
     ],
 )
 def test_malformed(kind, data, config, tmp_path):
     with pytest.raises(IngestionError):
         inspect_file(put(tmp_path / f"bad.{kind}", data), kind, config)
+
+
+@pytest.mark.parametrize(
+    "name,data,expected_encoding,expected_delimiter",
+    [
+        ("utf8", b"a,b\n1,2\n", "utf-8-sig", ","),
+        ("utf8_bom", "\ufeffa,b\n1,2\n".encode(), "utf-8-sig", ","),
+        ("cp1252", "item;price\ncafé;12€\n".encode("cp1252"), "cp1252", ";"),
+        ("semicolon", b"a;b\n1;2\n", "utf-8-sig", ";"),
+        ("tab", b"a\tb\n1\t2\n", "utf-8-sig", "\t"),
+        ("pipe", b"a|b\n1|2\n", "utf-8-sig", "|"),
+        ("ragged", b"a,b\n1\n1,2,3\n", "utf-8-sig", ","),
+        (
+            "title_footer",
+            b"Quarterly Report\n\ncol1;col2\n1;2\nEnd of Report\n",
+            "utf-8-sig",
+            ";",
+        ),
+    ],
+)
+def test_csv_variants_accepted(name, data, expected_encoding, expected_delimiter, config, tmp_path):
+    path = put(tmp_path / f"{name}.csv", data)
+    assert file_type(path) == "csv"
+    assert detect_csv(path) == (expected_encoding, expected_delimiter)
+    assert inspect_file(path, "csv", config) == [None]
+
+
+@pytest.mark.parametrize(
+    "name,data",
+    [
+        ("plain_text", b"just some plain text\nwithout any delimiter\n"),
+        ("control_chars", b"a,b\n1,\x01\n"),
+        ("empty", b""),
+        ("line_over_1mib", b"a,b\n" + b"x" * 1048577 + b"\n"),
+    ],
+)
+def test_csv_invalid_rejected(name, data, config, tmp_path):
+    path = put(tmp_path / f"{name}.csv", data)
+    with pytest.raises(IngestionError):
+        if file_type(path) == "csv":
+            inspect_file(path, "csv", config)
+
+
+@pytest.mark.parametrize(
+    "name,prefix",
+    [
+        ("late_cp1252", b"a,b\n" + b"1,2\n" * 2600 + b"caf\xe9,3\n"),
+        ("bom_late_invalid", b"\xef\xbb\xbfa,b\n" + b"1,2\n" * 2600 + b"bad\x81,3\n"),
+    ],
+)
+def test_csv_late_encoding_fallback(name, prefix, config, tmp_path):
+    path = put(tmp_path / f"{name}.csv", prefix)
+    assert file_type(path) == "csv"
+    assert inspect_file(path, "csv", config) == [None]
+
+
+@pytest.mark.parametrize("password", ["synthetic-reader", ""])
+def test_pdf_encryption_rejected_even_without_open_password(password, config, tmp_path):
+    path = put(tmp_path / "encrypted.pdf", pdf_bytes(encrypted=True, user_password=password))
+    with pytest.raises(IngestionError, match="Encrypted PDFs are not supported"):
+        inspect_file(path, "pdf", config)
 
 
 def test_caps_and_encryption(config, tmp_path):
