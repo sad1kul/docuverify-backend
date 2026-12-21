@@ -4,6 +4,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import create_engine
 from sqlalchemy.pool import NullPool
 
+from app import models  # noqa: F401
 from app.core.config import postgres_url
 from app.db.base import Base
 
