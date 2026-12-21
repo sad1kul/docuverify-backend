@@ -20,3 +20,75 @@ scaffold and exercised the endpoints, migrations, SQL permissions and RQ
 with local services. A separate Neon connector check exercised temporary
 schema creation and cleanup on the testing branch. The developer owns final
 review, Docker startup, live Python integration testing and publication.
+
+## Phase 2 instructions and implementation
+
+The developer requested database foundation and document ingestion in two gated
+checkpoints, with exactly two local commits and no pushes. Production migration,
+production uploads/data changes and additional infrastructure were prohibited.
+All database behavior had to be tested on the existing testing branch inside
+UUID-named schemas; migration 0001 and endpoint guards were to remain unchanged.
+
+Codex inspected the Phase 1 repository and implemented typed SQLAlchemy models,
+revision 0002, streaming multipart ingestion, local shared storage, Pydantic API
+contracts, structural inspection, database-owned queue recovery, synthetic tests
+and architecture documentation. No OCR, LLM processing, embeddings or deferred
+application tables were implemented. The developer retains technical review and
+production migration approval.
+
+### Engineering decisions
+
+- Exactly three tables, named checks and indexes, text status columns, and database
+  uniqueness. The tests invoke the actual 0002 upgrade/downgrade through Alembic's
+  migration context; they never substitute metadata creation or execute 0001.
+- Direct multipart callbacks enforce actual byte/header/file-count limits before
+  eager form buffering. Content signatures select canonical formats independently
+  of filenames and MIME claims. UUID paths and private temporary files separate
+  display names from storage locations.
+- API ingestion uses synchronous transactions in FastAPI's thread pool so API and
+  worker share the same transaction/recovery logic. Existing async health checks
+  are preserved. Worker engines use NullPool and are created in child execution;
+  startup recovery disposes its engine before the RQ worker forks/spawns.
+- Dispatch happens after database commit. Row locks and dispatch/attempt fencing
+  protect progress and results. Attempts are owned by PostgreSQL, not independent
+  RQ retry configuration. Recovery is paginated and runs at startup and retry.
+- A separate heartbeat thread keeps long inspection work alive. File/database
+  commits cannot be atomic together; ambiguous commits retain files safely, and
+  crash-orphan cleanup remains a documented operational limitation.
+- PDF/image/CSV checks and bounded ZIP/XML/spreadsheet parsing run in the worker.
+  Encrypted PDFs fail clearly without attempting decryption. The non-root API and
+  worker use one persistent Docker volume.
+- Test queues, schemas and storage are namespaced and removed. A separate Docker
+  harness points test API/worker containers at the guarded testing schema and
+  never submits documents to the production-connected API.
+
+### Verification performed
+
+Checkpoint 1 passed formatting, Ruff, secret scans, 16 unit tests and 6 integration
+tests. Production was read-only verified at revision 0001 with no application
+tables; no testing schemas remained. Local commit: `7296ddd`.
+
+A first Phase 2 run passed 36 unit tests and 14 integration tests, including all
+seven formats, four parallel identical uploads, enqueue failure, lost-queue
+recovery and a real macOS SpawnWorker. Four additional focused tests passed for
+stalled-worker fencing, heartbeat timing, rollback cleanup, HTTP limits and the
+1,000-page measurement (several checks share one test).
+
+The measured 1,000-page synthetic PDF inspection took 16.481 seconds including
+Neon page inserts, with exactly 1,000 page records. Sampled pytest-process RSS
+peaked at 146.98 MiB and grew 0.97 MiB during the interval (10 ms sampling). This is
+structural inspection performance, not OCR or AI extraction performance, and is
+not an isolated worker-memory benchmark.
+
+The isolated Docker pipeline inspected PDF, JPEG, PNG, TIFF, XLSX, XLS and CSV,
+using seven stored files, one attempt each, a shared writable volume and non-root
+API/worker containers. Test containers, volume and schema were removed afterward.
+The ordinary worker smoke command returned pong after rebuilding the images.
+
+One checkpoint 1 test initially expected a different CHECK constraint for a
+negative total that violates two checks; the expectation was corrected. The
+first threaded test harness exposed a Python fork warning, so SpawnWorker testing
+was moved to a fresh subprocess. Third-party PyMuPDF/Starlette deprecation warnings
+and a deliberately malformed TIFF fixture warning remain visible rather than
+being suppressed. Production-connected worker recovery warns while 0002 is
+intentionally unapplied.

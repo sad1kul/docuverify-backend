@@ -2,7 +2,8 @@ FROM python:3.12-slim
 COPY --from=ghcr.io/astral-sh/uv:0.13.15 /uv /usr/local/bin/uv
 WORKDIR /srv
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project && useradd --create-home app
+RUN uv sync --frozen --no-dev --no-install-project && useradd --create-home app \
+    && mkdir -p /srv/documents && chown app:app /srv/documents
 ENV PATH="/srv/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1
 COPY app ./app
 USER app

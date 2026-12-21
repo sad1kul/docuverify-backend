@@ -16,3 +16,4 @@ htmlcov/
 *.pem
 *.key
 dump.rdb
+var/documents/

@@ -8,8 +8,9 @@ from app.workers.tasks import ping
 
 
 def main() -> None:
-    with Redis.from_url(Settings().redis_url.get_secret_value()) as redis:
-        job = Queue("docuverify", connection=redis).enqueue(
+    config = Settings()
+    with Redis.from_url(config.redis_url.get_secret_value()) as redis:
+        job = Queue(config.rq_queue, connection=redis).enqueue(
             ping, job_id=f"smoke-{uuid4().hex}", ttl=60, result_ttl=60
         )
         result = job.latest_result(timeout=30)
