@@ -178,7 +178,8 @@ Automatic recovery (`requeue_stale`) still enforces the attempt cap. It preserve
 healthy RQ entries and recovers missing or stale work on retry or worker startup.
 Manual retry replaces the dispatch token atomically with the attempt reset.
 Queued work survives Redis enqueue failure in PostgreSQL. Encrypted PDFs,
-including those with an empty open password, fail inspection.
+including those with an empty open password, fail inspection. PDFs with any
+encryption, including owner-only protection, are rejected by design.
 
 ### Phase 2 verification
 

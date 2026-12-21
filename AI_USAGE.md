@@ -106,3 +106,9 @@ intentionally unapplied.
 - The isolated review copy passed Ruff, formatting and 63 unit tests. The
   23 integration tests were collected but require the guarded Neon test branch
   and local Redis; they were not executed in the review environment.
+- Final local verification on `fix/csv-intake-and-retry-reset` (`rq>=2.8,<3`):
+  `make check` passed Ruff, formatting, Gitleaks, and 63 unit tests; previously
+  verified queue and ingestion regression passed 16 tests; `test_models.py` and
+  `test_large_pdf.py` passed 5 tests against the guarded Neon test schema. The
+  full integration suite was not rerun in a single session after these final
+  adjustments.
