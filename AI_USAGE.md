@@ -92,3 +92,17 @@ was moved to a fresh subprocess. Third-party PyMuPDF/Starlette deprecation warni
 and a deliberately malformed TIFF fixture warning remain visible rather than
 being suppressed. Production-connected worker recovery warns while 0002 is
 intentionally unapplied.
+
+### Post-review fixes (`fix/csv-intake-and-retry-reset`)
+
+- Relaxed CSV intake via shared `detect_csv()` (`utf-8-sig`/`cp1252`/`latin-1`, `,`/`;`/tab/`|` delimiters, ragged rows).
+- Updated manual `POST /retry` to reset `attempts` to `0` for `failed` and stale `running` jobs while keeping the attempt cap in `requeue_stale`.
+
+### Queue recovery and encrypted PDF review fixes
+
+- Preserved healthy RQ entries, serialized dispatch with database row locks and
+  unique RQ job IDs, and fenced old tokens when resetting manual retries.
+- Rejected owner-only encrypted PDFs through the PDF trailer encryption entry.
+- The isolated review copy passed Ruff, formatting and 63 unit tests. The
+  23 integration tests were collected but require the guarded Neon test branch
+  and local Redis; they were not executed in the review environment.

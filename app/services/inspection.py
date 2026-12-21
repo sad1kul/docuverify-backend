@@ -11,7 +11,7 @@ from openpyxl import load_workbook
 from PIL import Image
 
 from app.core.config import Settings
-from app.services.storage import IngestionError
+from app.services.storage import IngestionError, detect_csv
 
 csv.field_size_limit(1048576)
 
@@ -108,6 +108,8 @@ def image_pages(path: Path, kind: str, config: Settings) -> list[str | None]:
 
 
 def csv_pages(path: Path) -> list[None]:
+    encoding, delimiter = detect_csv(path)
+
     def lines(source):
         while line := source.readline(1048577):
             if len(line) > 1048576:
@@ -116,26 +118,34 @@ def csv_pages(path: Path) -> list[None]:
                 raise IngestionError("CSV contains binary control characters")
             yield line
 
-    with path.open(encoding="utf-8-sig", newline="") as source:
-        width = None
-        rows = 0
-        for row in csv.reader(lines(source), strict=True):
-            if not row:
-                continue
-            width = width or len(row)
-            if width < 2 or width > 4096 or len(row) != width:
-                raise IngestionError("CSV rows must have consistent comma-separated columns")
-            rows += 1
-        if not rows:
-            raise IngestionError("CSV contains no rows")
-    return [None]
+    encodings = ("utf-8-sig", "cp1252", "latin-1")
+    for candidate in encodings[encodings.index(encoding) :]:
+        try:
+            with path.open(encoding=candidate, newline="") as source:
+                rows = 0
+                for row in csv.reader(lines(source), delimiter=delimiter, strict=False):
+                    if not row:
+                        continue
+                    if len(row) > 4096:
+                        raise IngestionError("CSV row exceeds 4096 fields")
+                    rows += 1
+                if not rows:
+                    raise IngestionError("CSV contains no rows")
+            return [None]
+        except UnicodeDecodeError:
+            continue
+    raise IngestionError("Malformed or unsupported document structure")
 
 
 def inspect_file(path: Path, kind: str, config: Settings) -> list[str | None]:
     try:
         if kind == "pdf":
             with pymupdf.open(path) as pdf:
-                if pdf.needs_pass or pdf.is_encrypted:
+                if (
+                    pdf.needs_pass
+                    or pdf.is_encrypted
+                    or pdf.xref_get_key(-1, "Encrypt")[0] != "null"
+                ):
                     raise IngestionError("Encrypted PDFs are not supported")
                 if pdf.is_repaired:
                     raise IngestionError("Malformed PDF requires repair")

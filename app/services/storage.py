@@ -50,6 +50,31 @@ def storage_path(root: Path, relative: str) -> Path:
     return resolved
 
 
+def detect_csv(path: Path) -> tuple[str, str]:
+    with path.open("rb") as source:
+        head = source.read(8192)
+    if not head:
+        raise IngestionError("Unsupported document content")
+    final = len(head) < 8192
+    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            sample = codecs.getincrementaldecoder(encoding)().decode(head, final=final)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not sample or any(ord(c) < 32 and c not in "\r\n\t" for c in sample):
+        raise IngestionError("Unsupported document content")
+    lines = [line for line in sample.splitlines() if line.strip()][:20]
+    if not lines:
+        raise IngestionError("Unsupported document content")
+    delimiters = (",", ";", "\t", "|")
+    counts = {delim: sum(line.count(delim) for line in lines) for delim in delimiters}
+    delimiter = max(counts, key=counts.get)
+    if counts[delimiter] == 0:
+        raise IngestionError("CSV must contain a supported delimiter")
+    return encoding, delimiter
+
+
 def file_type(path: Path) -> str:
     with path.open("rb") as source:
         head = source.read(8192)
@@ -66,15 +91,7 @@ def file_type(path: Path) -> str:
     ]:
         if head.startswith(signature):
             return kind
-    try:
-        # A UTF-8 character may straddle the bounded sniff buffer.
-        sample = codecs.getincrementaldecoder("utf-8-sig")().decode(head, final=False)
-    except UnicodeDecodeError:
-        raise IngestionError("Unsupported document content") from None
-    if not sample or any(ord(c) < 32 and c not in "\r\n\t" for c in sample):
-        raise IngestionError("Unsupported document content")
-    if "," not in sample:
-        raise IngestionError("CSV must contain comma-separated columns")
+    detect_csv(path)
     return "csv"
 
 

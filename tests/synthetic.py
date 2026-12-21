@@ -7,7 +7,7 @@ from openpyxl import Workbook
 from PIL import Image
 
 
-def pdf_bytes(pages=1, encrypted=False):
+def pdf_bytes(pages=1, encrypted=False, user_password="synthetic-reader"):
     with pymupdf.open() as pdf:
         for _ in range(pages):
             pdf.new_page(width=72, height=72)
@@ -16,7 +16,7 @@ def pdf_bytes(pages=1, encrypted=False):
             kwargs = {
                 "encryption": pymupdf.PDF_ENCRYPT_AES_256,
                 "owner_pw": "synthetic-owner",
-                "user_pw": "synthetic-reader",
+                "user_pw": user_password,
             }
         return pdf.tobytes(**kwargs)
 

@@ -141,9 +141,13 @@ curl -X POST "$TEST_API/api/v1/documents/$DOCUMENT_ID/retry"
 
 The multipart field is `files`, repeated for multiple files. No other fields are
 accepted. Detection uses content, not supplied extensions or MIME types. Supported
-formats are PDF, JPEG/JPG, PNG, TIFF/TIF, XLSX, XLS and CSV. Expensive validation is
-asynchronous: a structurally malformed or encrypted document may be accepted first
-and then transition to `failed` with a safe explanation.
+formats are PDF, JPEG/JPG, PNG, TIFF/TIF, XLSX, XLS and CSV. CSV intake accepts
+UTF-8 (with or without BOM), `cp1252`, and `latin-1`, auto-detects `,`, `;`, tab,
+or `|` delimiters, and allows ragged rows, title lines, and footers (rejecting
+empty files, plain text without delimiters, binary control characters, lines over
+1 MiB, and rows over 4,096 fields). Expensive validation is asynchronous: a
+structurally malformed or encrypted document may be accepted first and then
+transition to `failed` with a safe explanation.
 
 Upload responses contain `results`, one outcome per file in submission order:
 
@@ -167,9 +171,14 @@ are returned. OpenAPI is available at `/docs` and `/openapi.json`.
 Document lifecycle: `uploaded → queued → inspecting → inspected`. Successful jobs
 are `completed`; successful documents are **not** `completed`. Pages remain
 `pending`, with extraction fields unset. Inspect `/status` for progress and attempts.
-Retry returns 202 for recoverable failures/queued/stale work, and 409 for active,
-completed or exhausted work. It never resets the attempt count. Queued work survives
-Redis enqueue failure in PostgreSQL and can be re-enqueued on retry or worker startup.
+Manual `POST /retry` returns 202 and resets `attempts` to `0` for `failed` (including
+attempt-exhausted) or stale `running` jobs, keeps `attempts` unchanged for healthy
+`queued` work, and returns 409 for `completed`, fresh `running`, or missing jobs.
+Automatic recovery (`requeue_stale`) still enforces the attempt cap. It preserves
+healthy RQ entries and recovers missing or stale work on retry or worker startup.
+Manual retry replaces the dispatch token atomically with the attempt reset.
+Queued work survives Redis enqueue failure in PostgreSQL. Encrypted PDFs,
+including those with an empty open password, fail inspection.
 
 ### Phase 2 verification
 

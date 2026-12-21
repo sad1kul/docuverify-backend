@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID
 
 import pytest
@@ -79,3 +80,48 @@ with Redis.from_url(config.redis_url.get_secret_value()) as redis:
     assert job.status == "completed" and job.attempts == 1
     with Session(engine) as session:
         assert session.scalar(select(func.count()).select_from(DocumentPage)) == 1
+
+
+def test_recovery_preserves_healthy_queue_and_repairs_lost_work(isolated_queue, monkeypatch):
+    engine, config, client, redis, queue = isolated_queue
+    monkeypatch.setattr("app.services.documents.dispatch", real_dispatch)
+    monkeypatch.setattr("app.services.jobs.dispatch", real_dispatch)
+    doc = UUID(upload(client).json()["results"][0]["document_id"])
+    original = job_for(engine, doc)
+    assert queue.job_ids == [original.rq_job_id]
+
+    for _ in range(2):
+        assert requeue_stale(engine, config) == 0
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        responses = list(
+            pool.map(lambda _: client.post(f"/api/v1/documents/{doc}/retry"), range(4))
+        )
+    assert all(response.status_code == 202 for response in responses)
+    assert queue.job_ids == [original.rq_job_id]
+    assert job_for(engine, doc).rq_job_id == original.rq_job_id
+
+    # A job being dequeued but not yet claimed by PostgreSQL is still healthy.
+    redis.lmove(queue.key, queue.intermediate_queue_key, "LEFT", "RIGHT")
+    assert requeue_stale(engine, config) == 0
+    assert redis.lpos(queue.intermediate_queue_key, original.rq_job_id) == 0
+    assert queue.count == 0
+    redis.lmove(queue.intermediate_queue_key, queue.key, "LEFT", "RIGHT")
+
+    # An orphaned RQ hash without a queue entry is not healthy.
+    queue.remove(original.rq_job_id)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        recovered = list(pool.map(lambda _: requeue_stale(engine, config), range(4)))
+    assert sum(recovered) == 1
+    replacement = job_for(engine, doc)
+    assert replacement.rq_job_id != original.rq_job_id
+    assert queue.job_ids == [replacement.rq_job_id]
+    assert not real_dispatch(engine, config, original.id, original.rq_job_id)
+    assert requeue_stale(engine, config) == 0
+
+    # Redis loss may remove both the job hash and the queue.
+    queue.empty()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        recovered = list(pool.map(lambda _: requeue_stale(engine, config), range(4)))
+    assert sum(recovered) == 1
+    assert queue.job_ids == [replacement.rq_job_id]
+    assert job_for(engine, doc).attempts == 0

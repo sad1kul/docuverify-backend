@@ -124,7 +124,7 @@ stateDiagram-v2
     queued --> inspecting
     inspecting --> inspected
     inspecting --> failed
-    failed --> queued: explicit retry within attempt limit
+    failed --> queued: explicit retry resets attempt budget
     inspecting --> queued: stale heartbeat, attempts remaining
     inspected --> extracting: Phase 3
 ```
@@ -146,12 +146,16 @@ separate thread/connection. A resumed stale worker cannot publish over a newer
 attempt. Retrying deletes prior partial page rows at claim time and inserts in
 batches of 100. A uniqueness constraint provides an additional page-number guard.
 
-Redis enqueue follows database commit. An enqueue failure preserves queued state.
-`requeue_stale()` rotates dispatch identities and re-enqueues queued work, including
-messages lost on Redis restart, and recovers stale running jobs. It runs on worker
-startup and targeted retry. Running work with a recent heartbeat is left alone;
-exhausted jobs fail. PostgreSQL alone limits attempts; RQ automatic retries are
-not configured. Recovery is event-driven, not a periodic scheduler.
+Redis enqueue follows the initial database commit. Dispatch locks the document
+and job while checking RQ state and enqueuing with a unique job ID. A healthy
+queued entry or active dequeue handoff keeps its token; a missing entry can be
+dispatched again without a new attempt. Orphaned or terminal entries and stale
+running work receive a new token. An enqueue failure preserves queued state.
+Manual retry resets attempts and replaces the token in the same transaction.
+Recovery runs on worker startup and targeted retry. Running work with a recent
+heartbeat is left alone; exhausted automatic attempts fail. PostgreSQL limits
+attempts; RQ automatic retries are not configured. Recovery is event-driven,
+not a periodic scheduler.
 
 ## Storage and resource boundaries
 
