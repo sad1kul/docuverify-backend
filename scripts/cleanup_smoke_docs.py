@@ -75,8 +75,11 @@ def fetch_documents(connection, ids: tuple[UUID, ...], storage_root: Path):
     return documents
 
 
-def print_dry_run(documents) -> None:
-    print("DRY RUN: no rows or files were changed")
+def print_plan(documents, apply: bool) -> None:
+    if apply:
+        print("APPLY: deleting the rows and files listed below")
+    else:
+        print("DRY RUN: no rows or files were changed")
     print(f"documents: {len(documents)}")
     for document in documents:
         print(
@@ -141,7 +144,7 @@ def main() -> None:
     try:
         with engine.connect() as connection:
             documents = fetch_documents(connection, ids, settings.storage_root)
-        print_dry_run(documents)
+        print_plan(documents, args.apply)
         if not args.apply:
             return
 

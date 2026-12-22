@@ -2,7 +2,12 @@ from uuid import uuid4
 
 import pytest
 
-from scripts.cleanup_smoke_docs import ALLOWED_DOCUMENTS, require_allowed_ids, safe_storage_path
+from scripts.cleanup_smoke_docs import (
+    ALLOWED_DOCUMENTS,
+    print_plan,
+    require_allowed_ids,
+    safe_storage_path,
+)
 
 DOCUMENT_IDS = tuple(ALLOWED_DOCUMENTS)
 
@@ -38,3 +43,28 @@ def test_storage_path_rejects_symlink_escape(tmp_path):
     (root / "link.csv").symlink_to(outside)
     with pytest.raises(ValueError, match="outside STORAGE_ROOT"):
         safe_storage_path(root, "link.csv")
+
+
+def test_print_plan_labels_dry_run_and_apply(capsys):
+    document = {
+        "id": "test-id",
+        "filename": "smoke.csv",
+        "pages": 1,
+        "jobs": 2,
+        "file_path": "/srv/documents/smoke.csv",
+    }
+
+    print_plan([document], apply=False)
+    dry_run = capsys.readouterr().out
+    assert "DRY RUN: no rows or files were changed" in dry_run
+    assert "documents: 1" in dry_run
+    assert "document_pages=1, processing_jobs=2" in dry_run
+    assert "/srv/documents/smoke.csv" in dry_run
+
+    print_plan([document], apply=True)
+    applying = capsys.readouterr().out
+    assert "APPLY: deleting the rows and files listed below" in applying
+    assert "DRY RUN:" not in applying
+    assert "documents: 1" in applying
+    assert "document_pages=1, processing_jobs=2" in applying
+    assert "/srv/documents/smoke.csv" in applying
