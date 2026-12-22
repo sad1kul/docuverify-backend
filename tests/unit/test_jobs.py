@@ -90,6 +90,16 @@ def test_dispatch_preserves_healthy_job_and_rejects_superseded_token(dispatch_ca
     queue.enqueue.assert_not_called()
 
 
+def test_default_stale_threshold_exceeds_ocr_timeout_with_margin():
+    from pydantic import SecretStr
+
+    from app.core.config import Settings
+
+    config = Settings(_env_file=None, database_url=SecretStr("postgresql://localhost/test"))
+    assert config.stale_job_seconds > config.ocr_timeout_seconds + config.job_heartbeat_seconds
+    assert config.stale_job_seconds == 120
+
+
 def test_dispatch_redis_outage_preserves_queued_job(dispatch_case, monkeypatch):
     config, job, queue = dispatch_case
 

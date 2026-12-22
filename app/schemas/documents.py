@@ -10,6 +10,8 @@ DocumentStatus = Literal[
     "inspecting",
     "inspected",
     "extracting",
+    "extracted",
+    "partially_extracted",
     "validating",
     "review_required",
     "completed",
@@ -55,6 +57,11 @@ class StatusResponse(BaseModel):
     document_id: UUID
     status: DocumentStatus
     job: JobResponse | None
+    total_pages: int = 0
+    succeeded_pages: int = 0
+    failed_pages: int = 0
+    pending_pages: int = 0
+    processing_pages: int = 0
 
 
 class PageResponse(BaseModel):
@@ -66,6 +73,7 @@ class PageResponse(BaseModel):
     text: str | None
     extraction_method: str | None
     ocr_confidence: float | None
+    attempts: int
     status: str
     error: str | None
 

@@ -41,7 +41,7 @@ def test_all_formats_pipeline(runtime):
         assert job.status == "completed" and job.pages_done == job.pages_total == expected
         assert job.attempts == 1 and job.heartbeat_at and job.finished_at
         detail = client.get(f"/api/v1/documents/{doc}").json()
-        assert detail["status"] == "inspected" and detail["file_type"] == kind
+        assert detail["status"] == "extracting" and detail["file_type"] == kind
         assert "storage_path" not in detail
         pages = client.get(f"/api/v1/documents/{doc}/pages").json()
         assert pages["total"] == expected
@@ -166,7 +166,7 @@ def test_claiming_heartbeat_stale_and_fencing(runtime):
     completed = execute(engine, config, doc)
     assert completed.status == "completed" and completed.attempts == 2
     assert client.get(f"/api/v1/documents/{doc}/pages").json()["total"] == 1
-    assert client.post(f"/api/v1/documents/{doc}/retry").status_code == 409
+    assert client.post(f"/api/v1/documents/{doc}/retry").status_code == 202
 
 
 def test_stale_exhaustion_and_parallel_retry(runtime):
@@ -293,7 +293,7 @@ def test_cp1252_semicolon_ragged_csv_ingestion(runtime):
     doc = UUID(response.json()["results"][0]["document_id"])
     job = execute(engine, config, doc)
     assert job.status == "completed" and job.pages_done == 1
-    assert client.get(f"/api/v1/documents/{doc}").json()["status"] == "inspected"
+    assert client.get(f"/api/v1/documents/{doc}").json()["status"] == "extracting"
     assert client.get(f"/api/v1/documents/{doc}/pages").json()["total"] == 1
 
 
@@ -305,7 +305,7 @@ def test_late_cp1252_csv_ingestion(runtime):
     doc = UUID(response.json()["results"][0]["document_id"])
     job = execute(engine, config, doc)
     assert job.status == "completed" and job.pages_done == 1
-    assert client.get(f"/api/v1/documents/{doc}").json()["status"] == "inspected"
+    assert client.get(f"/api/v1/documents/{doc}").json()["status"] == "extracting"
     assert client.get(f"/api/v1/documents/{doc}/pages").json()["total"] == 1
 
 
@@ -352,7 +352,7 @@ def test_manual_retry_resets_exhausted_and_stale_jobs(runtime, monkeypatch):
     fail = False
     completed = execute(engine, config, doc)
     assert completed.status == "completed" and completed.attempts == 1
-    assert client.post(f"/api/v1/documents/{doc}/retry").status_code == 409
+    assert client.post(f"/api/v1/documents/{doc}/retry").status_code == 202
 
     # Stale-running manual retry resets attempts to 0 and completes.
     doc2 = UUID(upload(client, b"x;y\n1;2\n", "stale.csv").json()["results"][0]["document_id"])

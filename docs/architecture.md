@@ -129,10 +129,10 @@ stateDiagram-v2
     inspected --> extracting: Phase 3
 ```
 
-A successful inspection job transitions `queued → running → completed` while the
-document stops at `inspected`. Page records are `pending`; text, extraction method
-and OCR confidence remain NULL. Future page statuses include `extracting`,
-`extracted`, and `failed`.
+A successful inspection job transitions `queued → running → completed` and creates
+the extraction job in the same transaction. The document then enters `extracting`.
+Page records begin as `pending`; extraction records text, method, confidence and
+the terminal page status.
 
 The API promotes each temporary file and inserts its document and initial job in
 one database transaction. `UNIQUE(sha256)` resolves concurrent duplicates. Only
@@ -195,6 +195,22 @@ PDFs requiring a password fail without any decryption attempt.
 - Native parser memory is bounded indirectly by file, image and archive limits;
   these are not operating-system CPU/memory quotas. RSS measurements are inspection
   observations, not an OCR or AI performance benchmark.
-- Production stays on revision `0001` pending technical review. Health endpoints
-  remain usable; ingestion endpoints require `0002` and worker startup recovery
-  warns while those tables are absent.
+- The production revision was observed at `0003` on 2026-12-21. No further
+  production migration is part of Checkpoint A review.
+
+## Checkpoint A extraction review
+
+Inspection and extraction remain separate RQ job types with independent job
+attempt budgets. Inspection creates the queued extraction job in its completion
+transaction, and dispatches after commit. Extraction persists page attempts
+before processing and checks the job token under row locks when saving results.
+Successful pages are skipped on later deliveries. Each page result updates the
+job heartbeat and progress. A chunk reaching its time budget queues a new token.
+Stale extraction recovery resets interrupted pages or marks exhausted pages
+failed. Terminal document states are `extracted`, `partially_extracted`, and
+`failed` according to the page results. No later pipeline stage is chained.
+
+The isolated migration test creates its own schema and Alembic version table
+after checking the connected Neon database, role, and endpoint. Production was
+observed at revision 0003 on 2026-12-21; earlier revision statements above
+record historical checkpoints.

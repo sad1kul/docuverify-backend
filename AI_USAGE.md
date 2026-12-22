@@ -112,3 +112,43 @@ intentionally unapplied.
   `test_large_pdf.py` passed 5 tests against the guarded Neon test schema. The
   full integration suite was not rerun in a single session after these final
   adjustments.
+
+### Checkpoint A implementation assistance (2026-12-21)
+
+Codex added migration 0003, per-page extraction services, an extraction worker,
+API progress fields, Docker OCR dependencies, and guarded migration round-trip
+tests. The production migration was inadvertently applied by an earlier
+`alembic upgrade head` invocation, because Alembic reads `.env.migrate`.
+Subsequent work made no production DDL changes. A read-only check found
+production at revision 0003 and confirmed the runtime role cannot read
+`public.alembic_version` (SQLSTATE 42501), as migration 0001 intended.
+The private testing endpoint identity was verified before isolated test DDL.
+Only test outcomes explicitly reported from executed commands should be treated
+as verified; extraction and Docker runtime review is ongoing.
+
+The 2026-12-21 disposable Docker benchmark measured CER of 0/0 for clean,
+0/0 for 3-degree skewed, and 0.1111/0.1111 for noisy baseline/OpenCV scans.
+One clean PNG took 0.073 seconds; 1,000 digital PDF pages took 2.654 seconds.
+Peak process RSS was 187.44 MiB after the scan and 192.54 MiB after the PDF.
+These numbers exclude database and queue time.
+
+### Checkpoint A follow-up verification (2026-12-22)
+
+The complete unit suite passed 84 tests with six warnings. The guarded Neon
+integration suite passed 33 tests with six warnings. Docker runtime verification
+passed all seven supported formats, non-root API/worker checks, shared storage,
+multipart streaming, and credential isolation; its UUID test schema was removed.
+The guard received a dummy `DATABASE_URL_DIRECT` environment value so it did not
+read `.env.migrate`. Production migration status is being verified by the
+developer; no production migration or database operation was run here.
+
+The local Tesseract 5.5.6 CER rerun measured raw/whitespace-normalized values of
+0.0370/0.0370 for clean and 3-degree skew scans, and 0.1852/0.1852 for the
+2.5%-noise scan, each with baseline/optional preprocessing equal. Docker runtime
+verification did not measure RQ worker-process RSS.
+
+### Empty OCR fallback review (2026-12-22)
+
+`make check` passed with 84 unit tests. Ruff, formatting, and all Gitleaks scans
+passed. Six warnings were printed: five PyMuPDF deprecation warnings and one
+Pillow corrupt EXIF warning.

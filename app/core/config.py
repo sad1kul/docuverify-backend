@@ -20,7 +20,27 @@ class Settings(BaseSettings):
     upload_chunk_bytes: int = Field(default=1048576, gt=0, le=1048576)
     max_job_attempts: int = Field(default=3, gt=0)
     job_heartbeat_seconds: int = Field(default=30, gt=0)
-    stale_job_seconds: int = Field(default=300, gt=0)
+    stale_job_seconds: int = Field(default=120, gt=0)
+    ocr_render_dpi: int = Field(default=300, gt=0)
+    ocr_fallback_dpi: int = Field(default=200, gt=0)
+    ocr_min_dpi: int = Field(default=100, gt=0)
+    ocr_max_image_pixels: int = Field(default=40000000, gt=0)
+    ocr_timeout_seconds: int = Field(default=60, gt=0)
+    ocr_language: str = "eng"
+    ocr_preprocessing: bool = False
+    blank_page_ink_ratio: float = Field(default=0.0005, ge=0, le=1)
+    ocr_min_image_coverage: float = Field(default=0.05, gt=0, le=1)
+    ocr_image_coverage_ratio: float = Field(default=0.5, gt=0, le=1)
+    ocr_concurrent_pages: int = Field(default=1, gt=0)
+    omp_thread_limit: int = Field(default=1, gt=0)
+    digital_text_threshold: int = Field(default=30, gt=0)
+    chunk_time_budget_seconds: int = Field(default=600, gt=0)
+    extraction_max_attempts: int = Field(default=3, gt=0)
+    max_sheet_rows: int = Field(default=100000, gt=0)
+    max_row_columns: int = Field(default=4096, gt=0)
+    max_sheet_cells: int = Field(default=1000000, gt=0)
+    max_cell_characters: int = Field(default=65536, gt=0)
+    max_page_text_bytes: int = Field(default=1048576, gt=0)
     max_archive_entries: int = Field(default=10000, gt=0)
     max_archive_bytes: int = Field(default=536870912, gt=0)
     max_archive_entry_bytes: int = Field(default=67108864, gt=0)
@@ -32,6 +52,10 @@ class Settings(BaseSettings):
     def heartbeat_window(self):
         if self.stale_job_seconds <= self.job_heartbeat_seconds * 2:
             raise ValueError("STALE_JOB_SECONDS must exceed twice JOB_HEARTBEAT_SECONDS")
+        if self.stale_job_seconds <= self.ocr_timeout_seconds + self.job_heartbeat_seconds:
+            raise ValueError("STALE_JOB_SECONDS must exceed OCR timeout plus heartbeat margin")
+        if not self.ocr_render_dpi >= self.ocr_fallback_dpi >= self.ocr_min_dpi:
+            raise ValueError("OCR DPI must satisfy render >= fallback >= minimum")
         return self
 
 

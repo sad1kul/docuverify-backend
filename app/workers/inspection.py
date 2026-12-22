@@ -2,14 +2,14 @@ import logging
 import threading
 from uuid import UUID
 
-from sqlalchemy import Engine, create_engine, insert, update
+from sqlalchemy import Engine, create_engine, insert, select, update
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 from app.core.config import Settings, postgres_url
 from app.models import DocumentPage, ProcessingJob
 from app.services.inspection import inspect_file
-from app.services.jobs import claim, locked_job, now
+from app.services.jobs import claim, dispatch, locked_job, now
 from app.services.storage import IngestionError, storage_path
 
 logger = logging.getLogger(__name__)
@@ -104,6 +104,26 @@ def run_inspection(engine: Engine, config: Settings, job_id: UUID, token: str) -
                 job.status = "completed"
                 job.finished_at = job.heartbeat_at = now()
                 job.error = None
+                extraction = session.scalar(
+                    select(ProcessingJob).where(
+                        ProcessingJob.document_id == current.id,
+                        ProcessingJob.job_type == "extraction",
+                        ProcessingJob.status.in_(["queued", "running"]),
+                    )
+                )
+                if extraction is None:
+                    from uuid import uuid4
+
+                    extraction = ProcessingJob(
+                        document_id=current.id,
+                        job_type="extraction",
+                        max_attempts=config.max_job_attempts,
+                        rq_job_id=f"{config.rq_queue}-{uuid4().hex}",
+                    )
+                    session.add(extraction)
+                    session.flush()
+                current.status = "extracting"
+                extraction_id, extraction_token = extraction.id, extraction.rq_job_id
     except LostAttempt:
         logger.info("Inspection attempt superseded")
     except Exception as error:
@@ -122,6 +142,11 @@ def run_inspection(engine: Engine, config: Settings, job_id: UUID, token: str) -
             job.error = current.error = message
             job.finished_at = now()
         logger.warning("Inspection failed (%s)", type(error).__name__)
+        return
+    try:
+        dispatch(engine, config, extraction_id, extraction_token)
+    except Exception:
+        logger.warning("Extraction dispatch deferred; committed job remains recoverable")
 
 
 def inspect_document(job_id: str, token: str) -> None:

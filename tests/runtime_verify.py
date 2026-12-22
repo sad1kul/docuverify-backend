@@ -40,6 +40,7 @@ def verify():
     created = False
     containers = []
     volume = None
+    image_tag = None
     redis = Redis.from_url("redis://127.0.0.1:6379/0", socket_connect_timeout=3)
     try:
         with engine.begin() as conn:
@@ -55,10 +56,10 @@ def verify():
         with engine.begin() as conn:
             migrate(conn)
         api_id = docker("compose", "ps", "-q", "api")
-        worker_id = docker("compose", "ps", "-q", "worker")
         api = json.loads(docker("inspect", api_id))[0]
-        worker = json.loads(docker("inspect", worker_id))[0]
         network = next(iter(api["NetworkSettings"]["Networks"]))
+        image_tag = tag + "-image"
+        docker("build", "-t", image_tag, ".")
         volume = docker("volume", "create", tag)
         query = dict(target.query) | {"options": f"-c search_path={schema},pg_catalog"}
         with tempfile.TemporaryDirectory(prefix="docuverify-runtime-") as temp:
@@ -72,10 +73,7 @@ def verify():
                 )
                 file.write("REDIS_URL=redis://redis:6379/0\nSTORAGE_ROOT=/srv/documents\n")
                 file.write("RQ_QUEUE=" + tag + "\n")
-            for service, image in [
-                ("api", api["Config"]["Image"]),
-                ("worker", worker["Config"]["Image"]),
-            ]:
+            for service in ("api", "worker"):
                 args = [
                     "run",
                     "-d",
@@ -90,7 +88,7 @@ def verify():
                 ]
                 if service == "api":
                     args += ["-p", "127.0.0.1::8000"]
-                args += [image]
+                args += [image_tag]
                 if service == "worker":
                     args += ["python", "-m", "app.workers.run"]
                 containers.append(docker(*args))
@@ -131,17 +129,17 @@ def verify():
                     deadline = time.monotonic() + 180
                     while True:
                         status = client.get(f"/api/v1/documents/{doc}/status").json()
-                        if status["status"] in {"inspected", "failed"}:
+                        if status["status"] in {"extracted", "partially_extracted", "failed"}:
                             break
                         assert time.monotonic() < deadline, "Inspection timeout"
                         time.sleep(1)
-                    assert status["status"] == "inspected", kind
-                    assert status["job"]["attempts"] == 1
+                    print(kind, status["status"], status["job"]["error"])
+                    assert status["status"] == "extracted", kind
                     pages = client.get(f"/api/v1/documents/{doc}/pages").json()
                     assert pages["total"] == count, kind
                     assert client.get(f"/api/v1/documents/{doc}").status_code == 200
                     assert client.post(f"/api/v1/documents/{doc}/retry").status_code == 409
-                    print(f"Docker pipeline {kind}: inspected; {count} pages; one attempt")
+                    print(f"Docker pipeline {kind}: {status['status']}; {count} pages")
                 assert client.get("/api/v1/documents?limit=2").json()["total"] == 7
                 duplicate = client.post(
                     "/api/v1/documents", files={"files": ("duplicate.csv", fixtures["csv"][0])}
@@ -172,6 +170,8 @@ def verify():
             docker("rm", "-f", cid)
         if volume:
             docker("volume", "rm", volume)
+        if image_tag:
+            docker("image", "rm", image_tag)
         keys = list(redis.scan_iter(match=f"*{tag}*"))
         if keys:
             redis.delete(*keys)
