@@ -6,7 +6,7 @@ from PIL import Image
 from pydantic import SecretStr
 
 from app.core.config import Settings
-from app.services.extraction import _ocr
+from app.services.extraction import _empty_or_unreadable, extract_page
 from app.services.ocr import render_page_to_image
 from app.services.spreadsheet import serialize_rows
 from app.services.storage import IngestionError
@@ -53,9 +53,8 @@ def test_render_pixel_limit():
         assert image.width * image.height <= 1_000_000
 
 
-@pytest.mark.parametrize("preprocessing", [False, True])
 @pytest.mark.parametrize("kind", ["white", "noise", "offwhite_noise", "content"])
-def test_blank_page_ink_decision(config, monkeypatch, preprocessing, kind):
+def test_background_relative_blank_classification(config, kind):
     from PIL import Image, ImageDraw
 
     image = Image.new("L", (200, 200), 240 if kind == "offwhite_noise" else "white")
@@ -64,15 +63,15 @@ def test_blank_page_ink_decision(config, monkeypatch, preprocessing, kind):
             image.putpixel((x * 17, x * 19), 0)
     if kind == "content":
         ImageDraw.Draw(image).text((30, 50), "faint", fill=200)
-    monkeypatch.setattr("app.services.extraction.run_tesseract", lambda *_: ("", 0.9))
-    current = config.model_copy(update={"ocr_preprocessing": preprocessing})
-    assert _ocr(image, current) == ("", 0.9)
+    if kind == "content":
+        with pytest.raises(IngestionError, match="unreadable_page"):
+            _empty_or_unreadable(image, config)
+    else:
+        assert _empty_or_unreadable(image, config) == ("", None)
 
 
 def test_empty_ocr_scanned_page_blank_classification(config, monkeypatch, tmp_path):
     from PIL import Image, ImageDraw
-
-    from app.services.extraction import extract_page
 
     monkeypatch.setattr("app.services.extraction._ocr", lambda *_: ("", None))
     nonblank = Image.new("L", (200, 200), 255)
@@ -89,6 +88,18 @@ def test_empty_ocr_scanned_page_blank_classification(config, monkeypatch, tmp_pa
     nearblank.save(nearblank_path)
     result = extract_page(nearblank_path, "png", 1, config)
     assert (result["text"], result["method"], result["confidence"]) == ("", "ocr", None)
+
+
+def test_empty_ocr_faint_scanned_content_is_unreadable(config, monkeypatch, tmp_path):
+    from PIL import Image, ImageDraw
+
+    monkeypatch.setattr("app.services.extraction._ocr", lambda *_: ("", None))
+    image = Image.new("L", (200, 200), "white")
+    ImageDraw.Draw(image).text((30, 50), "faint real content", fill=200)
+    path = tmp_path / "faint-content.png"
+    image.save(path)
+    with pytest.raises(IngestionError, match="unreadable_page"):
+        extract_page(path, "png", 1, config)
 
 
 def test_tesseract_line_reconstruction(monkeypatch, tmp_path):

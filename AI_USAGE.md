@@ -146,3 +146,9 @@ The local Tesseract 5.5.6 CER rerun measured raw/whitespace-normalized values of
 0.0370/0.0370 for clean and 3-degree skew scans, and 0.1852/0.1852 for the
 2.5%-noise scan, each with baseline/optional preprocessing equal. Docker runtime
 verification did not measure RQ worker-process RSS.
+
+### Empty OCR fallback review (2026-12-22)
+
+`make check` passed with 84 unit tests. Ruff, formatting, and all Gitleaks scans
+passed. Six warnings were printed: five PyMuPDF deprecation warnings and one
+Pillow corrupt EXIF warning.
