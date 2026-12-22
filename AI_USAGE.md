@@ -147,6 +147,34 @@ The local Tesseract 5.5.6 CER rerun measured raw/whitespace-normalized values of
 2.5%-noise scan, each with baseline/optional preprocessing equal. Docker runtime
 verification did not measure RQ worker-process RSS.
 
+### Migration guard and OCR documentation (2026-12-22)
+
+Implemented an explicit migration target and write-host confirmation guard with
+pure unit-testable validation. The production URL settings loader is reached
+only after the process environment contains `MIGRATION_TARGET=production`.
+Read-only Alembic commands do not require host confirmation. `MigrationSettings`
+still reads `.env.migrate` when the explicit target is present; this task did
+not set that target or access production. Migration 0003 was not changed.
+
+Verified Alembic 1.20.1 exposes `Config.cmd_opts` and that parsed `current` and
+`upgrade` commands identify their command functions there. `env -u
+MIGRATION_TARGET -u MIGRATION_CONFIRM_HOST make migrate` exited 2 with usage
+text before invoking Alembic. `make check` passed with 91 unit tests and six
+warnings; Ruff, formatting and Gitleaks passed.
+
+Blank scanned pages: ink is the share of pixels darker than the page median gray
+minus 40; at or below `BLANK_PAGE_INK_RATIO` (default 0.0005), a page succeeds
+with empty text. Image-heavy PDF pages keep digital text when it has at least
+80% of the OCR character count or when OCR returns nothing. `OCR_MIN_IMAGE_COVERAGE`
+(default 0.05) triggers OCR on sparse-text pages; `OCR_IMAGE_COVERAGE_RATIO`
+(default 0.5) triggers OCR regardless of digital text. Content less than 40 gray
+levels darker than the background counts as blank; the blank ratio is unvalidated
+on real scans.
+
+The migration guard checks the explicit target, command type, direct owner
+identity and matching host confirmation for writes. `make check` passed with 94
+unit tests and six warnings; Ruff, formatting and all Gitleaks scans passed.
+
 ### Empty OCR fallback review (2026-12-22)
 
 `make check` passed with 84 unit tests. Ruff, formatting, and all Gitleaks scans
