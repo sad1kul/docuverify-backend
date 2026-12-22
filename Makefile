@@ -1,4 +1,4 @@
-.PHONY: setup up down test integration smoke lint format migrate secrets check
+.PHONY: setup up down test integration smoke lint format migrate migration-current secrets check
 
 setup:
 	uv sync --locked
@@ -31,7 +31,18 @@ format:
 	uv run --locked ruff format .
 
 migrate:
+	@if [ "$${MIGRATION_TARGET:-}" != "production" ] || [ -z "$${MIGRATION_CONFIRM_HOST:-}" ]; then \
+		echo 'Usage: MIGRATION_TARGET=production MIGRATION_CONFIRM_HOST=<database-host> make migrate'; \
+		exit 2; \
+	fi
 	uv run --locked alembic upgrade head
+
+migration-current:
+	@if [ "$${MIGRATION_TARGET:-}" != "production" ]; then \
+		echo 'Usage: MIGRATION_TARGET=production make migration-current'; \
+		exit 2; \
+	fi
+	uv run --locked alembic current
 
 secrets:
 	gitleaks git --staged --redact .

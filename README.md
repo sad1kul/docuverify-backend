@@ -71,12 +71,37 @@ in separate terminals. The worker uses SpawnWorker on macOS and Worker on Linux.
   Tests also verify the connected Neon endpoint, role and database before DDL.
   Each test uses a schema named test_ plus a random UUID, omits public from
   the search path and removes the schema on fixture teardown.
-- `make migrate` runs on the host and now targets revision 0003; use it only
-  after explicit migration approval. Revision 0001 installs vector if missing,
+- `make migration-current` reads the current revision after explicit target
+  selection. `make migrate` requires an explicit production target and the exact
+  direct database host. Revision 0001 installs vector if missing,
   grants runtime access to future public tables and sequences created by
   neondb_owner and protects alembic_version. Downgrade preserves pre-existing
   extension and grant state by leaving both in place.
 - `make format` applies Ruff fixes. `make lint` only checks files.
+
+### Migration runbook
+
+Migration settings load only when `MIGRATION_TARGET=production` is present in
+the process environment. Before a write, inspect the current revision:
+
+```sh
+MIGRATION_TARGET=production make migration-current
+```
+
+Review the revision and intended change. For a write, use the hostname from the
+direct `DATABASE_URL_DIRECT` URL as the confirmation value; do not use a pooled
+hostname or include credentials:
+
+```sh
+MIGRATION_TARGET=production MIGRATION_CONFIRM_HOST='<exact-direct-database-host>' make migrate
+MIGRATION_TARGET=production make migration-current
+```
+
+The migration environment independently checks the `neondb_owner` role, the
+`docuverify` database and a non-pooler host. Writes require matching host
+confirmation. Read-only `current`, `heads`, `history`, `branches` and `show`
+commands require the explicit target but no host confirmation.
+This confirmation is an accidental-run safeguard, not access control; anyone who can read .env.migrate can also read the database host and satisfy it.
 
 Health checks use a bounded async pool with connection checks. Ingestion routes
 run synchronous transactions off the event loop with NullPool. Jobs open synchronous
@@ -122,6 +147,9 @@ credentials. Compose fixes the storage root to the shared volume mount.
 | MAX_SPREADSHEET_SHEETS | 2000 |
 | RQ_QUEUE | docuverify |
 | STORAGE_ROOT (native) | var/documents |
+| BLANK_PAGE_INK_RATIO | 0.0005 |
+| OCR_MIN_IMAGE_COVERAGE | 0.05 |
+| OCR_IMAGE_COVERAGE_RATIO | 0.5 |
 
 ### API contract
 
@@ -221,11 +249,16 @@ English traineddata `1:4.1.0-2` during image build.
 Image-heavy PDF pages are OCRed when summed image coverage reaches 50%; blank
 scans are accepted when dark-pixel ratio is at most 0.0005, while nonblank scans
 that produce no OCR words fail as unreadable.
+The ink ratio counts pixels below the page median gray value minus 40. If
+digital text has at least 80% as many non-whitespace characters as OCR output,
+the digital text is kept; digital text is also kept whenever OCR returns empty.
+Sparse-text OCR begins at `OCR_MIN_IMAGE_COVERAGE`; image-heavy OCR uses
+`OCR_IMAGE_COVERAGE_RATIO`. Content less than 40 gray levels darker than the
+background counts as blank. The blank ratio still needs checking on real scans.
 
-The current production migration revision was read-only verified as 0003 on
-2026-12-21. Do not run `make migrate` against production during this review.
-Migration round-trip tests use only the guarded testing endpoint and private
-UUID-named schemas; they remove those schemas afterward.
+Migration status is verified by the developer. This work did not access
+production. Migration round-trip tests use only the guarded testing endpoint
+and private UUID-named schemas; they remove those schemas afterward.
 
 ### Checkpoint A measured extraction (2026-12-21)
 
