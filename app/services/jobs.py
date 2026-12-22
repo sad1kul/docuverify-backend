@@ -7,7 +7,7 @@ from redis.exceptions import RedisError
 from rq import Queue
 from rq.exceptions import DuplicateJobError
 from rq.utils import utcparse
-from sqlalchemy import Engine, delete, select
+from sqlalchemy import Engine, delete, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -76,8 +76,13 @@ def dispatch(engine: Engine, config: Settings, job_id: UUID, token: str) -> bool
                     # Fence an orphaned or terminal RQ entry before redispatching.
                     redis.lrem(queue.key, 0, token)
                     token = job.rq_job_id = new_token(config)
+                worker_path = (
+                    "app.workers.extraction.extract_document"
+                    if getattr(job, "job_type", "inspection") == "extraction"
+                    else "app.workers.inspection.inspect_document"
+                )
                 queue.enqueue(
-                    "app.workers.inspection.inspect_document",
+                    worker_path,
                     str(job_id),
                     token,
                     job_id=token,
@@ -89,8 +94,8 @@ def dispatch(engine: Engine, config: Settings, job_id: UUID, token: str) -> bool
                 job.error = None
                 return True
         except (RedisError, DuplicateJobError):
-            job.error = "Queue unavailable; retry to enqueue inspection"
-            logger.warning("Inspection dispatch deferred")
+            job.error = "Queue unavailable; retry to enqueue processing"
+            logger.warning("Processing dispatch deferred")
             return False
 
 
@@ -102,14 +107,43 @@ def recover_job(engine: Engine, config: Settings, job_id: UUID, cutoff: datetime
         heartbeat = job.heartbeat_at or job.started_at or job.created_at
         if job.status == "running" and heartbeat > cutoff:
             return None
+        if job.job_type == "extraction" and job.status == "running":
+            job.attempts = min(job.max_attempts, job.attempts + 1)
+            pages = list(
+                session.scalars(
+                    select(DocumentPage)
+                    .where(
+                        DocumentPage.document_id == document.id,
+                        DocumentPage.status == "extracting",
+                    )
+                    .with_for_update()
+                )
+            )
+            for page in pages:
+                page.status = "pending" if page.attempts < page.max_attempts else "failed"
+                page.error = (
+                    None
+                    if page.status == "pending"
+                    else "Page attempt limit exhausted after interruption"
+                )
         if job.attempts >= job.max_attempts:
             job.status = document.status = "failed"
-            job.error = document.error = "Inspection attempt limit exhausted"
+            job.error = document.error = f"{job.job_type.capitalize()} attempt limit exhausted"
             job.finished_at = now()
+            if job.job_type == "extraction":
+                session.execute(
+                    update(DocumentPage)
+                    .where(
+                        DocumentPage.document_id == document.id,
+                        DocumentPage.status.in_(["pending", "extracting"]),
+                    )
+                    .values(status="failed", error="Extraction job attempt limit exhausted")
+                )
             return None
         if job.status == "running" or not job.rq_job_id:
             job.rq_job_id = new_token(config)
-            job.status = document.status = "queued"
+            job.status = "queued"
+            document.status = "queued" if job.job_type == "inspection" else "extracting"
             job.heartbeat_at = None
             job.finished_at = None
             job.error = document.error = None
@@ -120,7 +154,7 @@ def requeue_stale(engine: Engine, config: Settings, document_id: UUID | None = N
     cutoff = now() - timedelta(seconds=config.stale_job_seconds)
     query = select(ProcessingJob.id).where(
         ProcessingJob.status.in_(["queued", "running"]),
-        ProcessingJob.job_type == "inspection",
+        ProcessingJob.job_type.in_(["inspection", "extraction"]),
     )
     if document_id:
         query = query.where(ProcessingJob.document_id == document_id)
@@ -154,28 +188,66 @@ def retry_document(engine: Engine, config: Settings, document_id: UUID):
             raise IngestionError("Document not found", 404)
         job = session.scalar(
             select(ProcessingJob)
-            .where(ProcessingJob.document_id == document_id, ProcessingJob.job_type == "inspection")
+            .where(
+                ProcessingJob.document_id == document_id,
+                ProcessingJob.job_type.in_(["inspection", "extraction"]),
+            )
             .order_by(ProcessingJob.created_at.desc(), ProcessingJob.id.desc())
             .limit(1)
             .with_for_update()
         )
         if job is None:
-            raise IngestionError("No inspection job to retry", 409)
+            raise IngestionError("No processing job to retry", 409)
         cutoff = now() - timedelta(seconds=config.stale_job_seconds)
         if job.status == "completed":
-            raise IngestionError("Document inspection already completed", 409)
+            if job.job_type == "inspection" and document.status == "inspected":
+                job = ProcessingJob(
+                    document_id=document_id,
+                    job_type="extraction",
+                    max_attempts=config.max_job_attempts,
+                    rq_job_id=new_token(config),
+                )
+                session.add(job)
+                session.flush()
+                document.status = "extracting"
+            elif job.job_type == "extraction" and document.status in {
+                "partially_extracted",
+                "failed",
+            }:
+                job = ProcessingJob(
+                    document_id=document_id,
+                    job_type="extraction",
+                    max_attempts=config.max_job_attempts,
+                    rq_job_id=new_token(config),
+                    pages_total=document.page_count,
+                )
+                session.add(job)
+                session.flush()
+                document.status = "extracting"
+            else:
+                raise IngestionError("Document processing already completed", 409)
         if (
             job.status == "running"
             and (job.heartbeat_at or job.started_at or job.created_at) > cutoff
         ):
-            raise IngestionError("Inspection is still running", 409)
+            raise IngestionError("Processing is still running", 409)
         if job.status in {"failed", "running"}:
             job.attempts = 0
             job.rq_job_id = new_token(config)
-            job.status = document.status = "queued"
+            job.status = "queued"
+            document.status = "queued" if job.job_type == "inspection" else "extracting"
             job.error = document.error = None
             job.finished_at = None
             job.heartbeat_at = None
+        if job.job_type == "extraction":
+            session.execute(
+                update(DocumentPage)
+                .where(
+                    DocumentPage.document_id == document_id,
+                    DocumentPage.status == "failed",
+                )
+                .values(status="pending", attempts=0, error=None)
+            )
     requeue_stale(engine, config, document_id)
     with Session(engine) as session:
         return session.get(ProcessingJob, job.id)

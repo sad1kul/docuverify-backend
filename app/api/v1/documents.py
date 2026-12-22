@@ -139,6 +139,36 @@ def get_status(document_id: UUID, request: Request):
             document_id=document.id,
             status=document.status,
             job=JobResponse.model_validate(job) if job else None,
+            total_pages=session.scalar(
+                select(func.count())
+                .select_from(DocumentPage)
+                .where(DocumentPage.document_id == document_id)
+            )
+            or 0,
+            succeeded_pages=session.scalar(
+                select(func.count())
+                .select_from(DocumentPage)
+                .where(DocumentPage.document_id == document_id, DocumentPage.status == "extracted")
+            )
+            or 0,
+            failed_pages=session.scalar(
+                select(func.count())
+                .select_from(DocumentPage)
+                .where(DocumentPage.document_id == document_id, DocumentPage.status == "failed")
+            )
+            or 0,
+            pending_pages=session.scalar(
+                select(func.count())
+                .select_from(DocumentPage)
+                .where(DocumentPage.document_id == document_id, DocumentPage.status == "pending")
+            )
+            or 0,
+            processing_pages=session.scalar(
+                select(func.count())
+                .select_from(DocumentPage)
+                .where(DocumentPage.document_id == document_id, DocumentPage.status == "extracting")
+            )
+            or 0,
         )
 
 
@@ -149,7 +179,13 @@ def retry(document_id: UUID, request: Request):
 
 
 @router.get("/{document_id}/pages", response_model=PageList)
-def list_pages(document_id: UUID, request: Request, limit: Limit = 20, offset: Offset = 0):
+def list_pages(
+    document_id: UUID,
+    request: Request,
+    limit: Limit = 20,
+    offset: Offset = 0,
+    include_text: bool = False,
+):
     with Session(request.app.state.document_engine) as session:
         require_document(session, document_id)
         total = session.scalar(
@@ -164,8 +200,12 @@ def list_pages(document_id: UUID, request: Request, limit: Limit = 20, offset: O
             .offset(offset)
             .limit(limit)
         )
+        items = [PageResponse.model_validate(p) for p in pages]
+        if not include_text:
+            for item in items:
+                item.text = None
         return PageList(
-            items=[PageResponse.model_validate(p) for p in pages],
+            items=items,
             total=total,
             limit=limit,
             offset=offset,

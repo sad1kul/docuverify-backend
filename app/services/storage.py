@@ -1,5 +1,7 @@
 import codecs
+import csv
 import hashlib
+import io
 import os
 import re
 import tempfile
@@ -56,7 +58,11 @@ def detect_csv(path: Path) -> tuple[str, str]:
     if not head:
         raise IngestionError("Unsupported document content")
     final = len(head) < 8192
-    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+    encodings = (
+        ("utf-8-sig",) if head.startswith(codecs.BOM_UTF8) else ("utf-8-sig", "cp1252", "latin-1")
+    )
+    sample = None
+    for encoding in encodings:
         try:
             sample = codecs.getincrementaldecoder(encoding)().decode(head, final=final)
             break
@@ -68,7 +74,13 @@ def detect_csv(path: Path) -> tuple[str, str]:
     if not lines:
         raise IngestionError("Unsupported document content")
     delimiters = (",", ";", "\t", "|")
-    counts = {delim: sum(line.count(delim) for line in lines) for delim in delimiters}
+    counts = {}
+    for delim in delimiters:
+        try:
+            rows = list(csv.reader(io.StringIO(sample), delimiter=delim, strict=True))
+            counts[delim] = sum(max(0, len(row) - 1) for row in rows)
+        except csv.Error:
+            counts[delim] = -1
     delimiter = max(counts, key=counts.get)
     if counts[delimiter] == 0:
         raise IngestionError("CSV must contain a supported delimiter")

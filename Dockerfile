@@ -1,4 +1,7 @@
 FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    tesseract-ocr=5.5.0-1+b1 tesseract-ocr-eng=1:4.1.0-2 \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=ghcr.io/astral-sh/uv:0.13.15 /uv /usr/local/bin/uv
 WORKDIR /srv
 COPY pyproject.toml uv.lock ./

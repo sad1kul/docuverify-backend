@@ -43,7 +43,7 @@ class Document(Timestamps, Base):
         ),
         CheckConstraint(
             "status IN ('uploaded','queued','inspecting','inspected','extracting',"
-            "'validating','review_required','completed','failed')",
+            "'extracted','partially_extracted','validating','review_required','completed','failed')",
             name="ck_documents_status",
         ),
         Index("ix_documents_created_at_id", "created_at", "id"),
@@ -66,6 +66,10 @@ class DocumentPage(Timestamps, Base):
         UniqueConstraint("document_id", "page_number", name="uq_document_pages_number"),
         CheckConstraint("page_number >= 1", name="ck_document_pages_number"),
         CheckConstraint(
+            "attempts >= 0 AND max_attempts >= 1 AND attempts <= max_attempts",
+            name="ck_document_pages_attempts",
+        ),
+        CheckConstraint(
             "extraction_method IN ('digital','ocr','spreadsheet')",
             name="ck_document_pages_extraction_method",
         ),
@@ -80,6 +84,8 @@ class DocumentPage(Timestamps, Base):
         ForeignKey("documents.id", name="fk_document_pages_document", ondelete="CASCADE")
     )
     page_number: Mapped[int] = mapped_column(Integer)
+    attempts: Mapped[int] = mapped_column(Integer, server_default="0")
+    max_attempts: Mapped[int] = mapped_column(Integer, server_default="3")
     sheet_name: Mapped[str | None] = mapped_column(Text)
     text: Mapped[str | None] = mapped_column(Text)
     extraction_method: Mapped[str | None] = mapped_column(Text)

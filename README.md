@@ -44,7 +44,7 @@ Use a test branch without real data and rotate credentials inherited from its pa
 ### Start the services
 
 ```sh
-# Migration 0002 is pending review; do not run make migrate here.
+# Production migrations require separate approval; do not run make migrate here.
 make up
 curl -fsS http://localhost:8000/health
 curl -fsS http://localhost:8000/health/db
@@ -71,7 +71,7 @@ in separate terminals. The worker uses SpawnWorker on macOS and Worker on Linux.
   Tests also verify the connected Neon endpoint, role and database before DDL.
   Each test uses a schema named test_ plus a random UUID, omits public from
   the search path and removes the schema on fixture teardown.
-- `make migrate` runs on the host and now targets revision 0002; use it only
+- `make migrate` runs on the host and now targets revision 0003; use it only
   after explicit migration approval. Revision 0001 installs vector if missing,
   grants runtime access to future public tables and sequences created by
   neondb_owner and protects alembic_version. Downgrade preserves pre-existing
@@ -83,13 +83,12 @@ run synchronous transactions off the event loop with NullPool. Jobs open synchro
 sessions inside the worker child with NullPool. This avoids sharing connections
 across forks. Both use Psycopg 3 so the Neon connection options are consistent.
 
-## Phase 2: ingestion (migration pending production review)
+## Phase 2: ingestion (historical checkpoint)
 
 Revision `0002_document_ingestion.py` adds documents, pages and processing jobs.
-**Do not run `make migrate` against the current production environment until
-technical review explicitly approves it.** Phase 2 tests apply only `0002` in
-UUID-named testing schemas, then drop those schemas. Production remains on `0001`;
-new ingestion routes require `0002`. Health checks and the worker ping remain
+Phase 2 tests originally applied `0002` in UUID-named testing schemas, then
+dropped those schemas. Production was later observed at `0003` on 2026-12-21;
+new ingestion routes require at least `0002`. Health checks and the worker ping remain
 available without it. Worker startup logs a recovery warning when tables are absent.
 
 Run `uv sync --locked` after pulling changes. The locked parsers are PyMuPDF,
@@ -115,7 +114,7 @@ credentials. Compose fixes the storage root to the shared volume mount.
 | MAX_IMAGE_PIXELS | 40000000 per frame |
 | UPLOAD_CHUNK_BYTES | 1048576 (maximum configurable chunk) |
 | MAX_JOB_ATTEMPTS | 3 |
-| JOB_HEARTBEAT_SECONDS / STALE_JOB_SECONDS | 30 / 300 |
+| JOB_HEARTBEAT_SECONDS / STALE_JOB_SECONDS | 30 / 120 |
 | MAX_ARCHIVE_ENTRIES | 10000 |
 | MAX_ARCHIVE_BYTES | 536870912 expanded bytes |
 | MAX_ARCHIVE_ENTRY_BYTES | 67108864; also maximum XLS input |
@@ -202,3 +201,47 @@ insertion, with sampled pytest-process RSS; it excludes OCR and AI extraction.
 
 See [architecture](docs/architecture.md) for diagrams, the six deferred tables,
 recovery fencing, crash-orphan limitations and local-only security boundaries.
+
+## Checkpoint A document extraction (under review)
+
+Revision 0003 adds `extracted` and `partially_extracted` document states plus
+per-page `attempts` and `max_attempts`. Inspection creates an extraction job in
+its completion transaction; dispatch follows commit. The extraction worker
+claims one page at a time, records results independently, and resumes pending
+pages after a chunk deadline. The API excludes page text unless
+`include_text=true` is supplied.
+
+PDF digital text uses PyMuPDF. Scans and images use Tesseract English OCR;
+optional OpenCV preprocessing is disabled by default. Worksheets and CSV rows are serialized as quoted CSV,
+with configured row, column, cell and UTF-8 output limits. Hidden XLSX sheets
+are included with a `[hidden]` marker. XLSX uses cached formula values and does
+not evaluate formulas or macros. Native macOS OCR development requires
+`brew install tesseract`; the Docker worker installs Tesseract `5.5.0-1+b1` and
+English traineddata `1:4.1.0-2` during image build.
+
+The current production migration revision was read-only verified as 0003 on
+2026-12-21. Do not run `make migrate` against production during this review.
+Migration round-trip tests use only the guarded testing endpoint and private
+UUID-named schemas; they remove those schemas afterward.
+
+### Checkpoint A measured extraction (2026-12-21)
+
+A disposable worker image processed synthetic scans containing the ground-truth
+text `Invoice 123456 Total 987.65`. Tesseract baseline and the OpenCV grayscale
+plus Otsu threshold pipeline produced these character error rates:
+
+| Scan | Baseline CER | OpenCV CER |
+| --- | ---: | ---: |
+| Clean | 0.0000 | 0.0000 |
+| Skewed 3 degrees | 0.0000 | 0.0000 |
+| Noisy (2.5% black pixels) | 0.1111 | 0.1111 |
+
+No measured case improved with preprocessing: clean and skewed scans were 0.0000
+CER in both modes, and the noisy scan was 0.1111 in both modes. Preprocessing is
+therefore disabled by default and remains opt-in. A single
+clean PNG extraction took 0.073 seconds with peak process RSS 187.44 MiB. A
+synthetic 1,000-page digital PDF took 2.654 seconds for 1,000 successful pages,
+with peak process RSS 192.54 MiB. These are extraction-service measurements in
+a disposable Docker process; they exclude PostgreSQL and Redis time. Digital
+PDF timing is not OCR timing. The isolated Docker API/worker pipeline extracted
+all seven formats and removed its test schema after verification.
