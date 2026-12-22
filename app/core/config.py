@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     ocr_language: str = "eng"
     ocr_preprocessing: bool = False
     blank_page_ink_ratio: float = Field(default=0.0005, ge=0, le=1)
+    ocr_min_image_coverage: float = Field(default=0.05, gt=0, le=1)
     ocr_image_coverage_ratio: float = Field(default=0.5, gt=0, le=1)
     ocr_concurrent_pages: int = Field(default=1, gt=0)
     omp_thread_limit: int = Field(default=1, gt=0)

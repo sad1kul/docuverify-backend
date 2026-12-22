@@ -13,7 +13,6 @@ from app.services.storage import IngestionError
 
 
 def _ocr(image: Image.Image, config: Settings):
-    gray = image.convert("L")
     if not config.ocr_preprocessing:
         with tempfile.NamedTemporaryFile(suffix=".png") as temporary:
             image.save(temporary.name)
@@ -23,8 +22,6 @@ def _ocr(image: Image.Image, config: Settings):
                 config.ocr_timeout_seconds,
                 config.omp_thread_limit,
             )
-        if not text:
-            return _empty_or_unreadable(gray, config)
         return text, confidence
     import cv2
     import numpy as np
@@ -39,14 +36,13 @@ def _ocr(image: Image.Image, config: Settings):
             config.ocr_timeout_seconds,
             config.omp_thread_limit,
         )
-    if not text:
-        return _empty_or_unreadable(gray, config)
     return text, confidence
 
 
 def _empty_or_unreadable(gray: Image.Image, config: Settings):
     pixels = __import__("numpy").asarray(gray)
-    dark_ratio = float((pixels < 250).mean())
+    background = float(__import__("numpy").median(pixels))
+    dark_ratio = float((pixels < background - 40).mean())
     if dark_ratio <= config.blank_page_ink_ratio:
         return "", None
     raise IngestionError("unreadable_page")
@@ -79,7 +75,7 @@ def extract_page(path: Path, file_type: str, page_number: int, config: Settings)
                 sum(not character.isspace() for character in text) >= config.digital_text_threshold
             )
             should_ocr = coverage >= config.ocr_image_coverage_ratio or (
-                not has_digital_text and coverage > 0
+                not has_digital_text and coverage >= config.ocr_min_image_coverage
             )
             if should_ocr:
                 image = render_page_to_image(
@@ -93,9 +89,18 @@ def extract_page(path: Path, file_type: str, page_number: int, config: Settings)
                     ocr_text, confidence = _ocr(image, config)
                 except OcrUnavailable:
                     raise
-                if ocr_text or not has_digital_text:
+                digital_characters = sum(not character.isspace() for character in text)
+                ocr_characters = sum(not character.isspace() for character in ocr_text)
+                if ocr_characters == 0 and digital_characters == 0:
+                    ocr_text, confidence = _empty_or_unreadable(image.convert("L"), config)
+                prefer_digital = digital_characters > 0 and (
+                    ocr_characters == 0 or digital_characters >= 0.8 * ocr_characters
+                )
+                if not prefer_digital:
                     text = ocr_text
                     method = "ocr"
+                else:
+                    confidence = None
             elif not text and page.get_contents():
                 # A page with drawing commands but no readable text needs review.
                 drawings = page.get_drawings()
@@ -109,6 +114,8 @@ def extract_page(path: Path, file_type: str, page_number: int, config: Settings)
             frame = image.copy()
             frame.load()
             text, confidence = _ocr(frame, config)
+            if not text:
+                text, confidence = _empty_or_unreadable(frame.convert("L"), config)
             method = "ocr"
     if len(text.encode("utf-8")) > config.max_page_text_bytes:
         raise IngestionError("content_too_large")

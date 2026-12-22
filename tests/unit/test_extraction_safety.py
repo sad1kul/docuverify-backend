@@ -54,23 +54,41 @@ def test_render_pixel_limit():
 
 
 @pytest.mark.parametrize("preprocessing", [False, True])
-@pytest.mark.parametrize("kind", ["white", "noise", "content"])
+@pytest.mark.parametrize("kind", ["white", "noise", "offwhite_noise", "content"])
 def test_blank_page_ink_decision(config, monkeypatch, preprocessing, kind):
     from PIL import Image, ImageDraw
 
-    image = Image.new("L", (200, 200), "white")
-    if kind == "noise":
+    image = Image.new("L", (200, 200), 240 if kind == "offwhite_noise" else "white")
+    if kind in {"noise", "offwhite_noise"}:
         for x in range(8):
             image.putpixel((x * 17, x * 19), 0)
     if kind == "content":
-        ImageDraw.Draw(image).text((30, 50), "faint", fill=220)
+        ImageDraw.Draw(image).text((30, 50), "faint", fill=200)
     monkeypatch.setattr("app.services.extraction.run_tesseract", lambda *_: ("", 0.9))
     current = config.model_copy(update={"ocr_preprocessing": preprocessing})
-    if kind == "content":
-        with pytest.raises(IngestionError, match="unreadable_page"):
-            _ocr(image, current)
-    else:
-        assert _ocr(image, current) == ("", None)
+    assert _ocr(image, current) == ("", 0.9)
+
+
+def test_empty_ocr_scanned_page_blank_classification(config, monkeypatch, tmp_path):
+    from PIL import Image, ImageDraw
+
+    from app.services.extraction import extract_page
+
+    monkeypatch.setattr("app.services.extraction._ocr", lambda *_: ("", None))
+    nonblank = Image.new("L", (200, 200), 255)
+    ImageDraw.Draw(nonblank).text((30, 50), "scanned content", fill=100)
+    nonblank_path = tmp_path / "nonblank.png"
+    nonblank.save(nonblank_path)
+    with pytest.raises(IngestionError, match="unreadable_page"):
+        extract_page(nonblank_path, "png", 1, config)
+
+    nearblank = Image.new("L", (200, 200), 240)
+    for x in range(8):
+        nearblank.putpixel((x * 17, x * 19), 0)
+    nearblank_path = tmp_path / "nearblank.png"
+    nearblank.save(nearblank_path)
+    result = extract_page(nearblank_path, "png", 1, config)
+    assert (result["text"], result["method"], result["confidence"]) == ("", "ocr", None)
 
 
 def test_tesseract_line_reconstruction(monkeypatch, tmp_path):
@@ -121,7 +139,7 @@ def test_image_coverage_triggers_ocr_but_small_logo_stays_digital(config, monkey
 
     def ocr(_image, _config):
         calls.append(True)
-        return "scan text", 0.9
+        return "recognized complete scanned invoice content", 0.9
 
     monkeypatch.setattr("app.services.extraction._ocr", ocr)
     small_path = tmp_path / "logo.pdf"
@@ -144,5 +162,39 @@ def test_image_coverage_triggers_ocr_but_small_logo_stays_digital(config, monkey
             page.insert_image(pymupdf.Rect(x, 30, x + 12, 90), stream=image_data)
         doc.save(tiled_path)
     result = extract_page(tiled_path, "pdf", 1, config)
-    assert result["method"] == "ocr" and result["text"] == "scan text"
+    assert (
+        result["method"] == "ocr"
+        and result["text"] == "recognized complete scanned invoice content"
+    )
     assert len(calls) == 1
+
+    background_path = tmp_path / "background.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=100, height=100)
+        page.insert_image(page.rect, stream=image_data)
+        page.insert_text(
+            (5, 15), "This digitally typeset text is longer than the OCR stamp.", fontsize=5
+        )
+        doc.save(background_path)
+    monkeypatch.setattr("app.services.extraction._ocr", lambda *_: ("", None))
+    result = extract_page(background_path, "pdf", 1, config)
+    assert result["method"] == "digital" and "typeset" in result["text"]
+
+    bates_path = tmp_path / "bates.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=100, height=100)
+        page.insert_image(page.rect, stream=image_data)
+        page.insert_text((5, 15), "BATES DOCUMENT CONTROL 2026-123456789", fontsize=5)
+        doc.save(bates_path)
+    ocr_content = "The scanned invoice contains extensive reconstructed line content."
+    monkeypatch.setattr("app.services.extraction._ocr", lambda *_: (ocr_content, 0.9))
+    result = extract_page(bates_path, "pdf", 1, config)
+    assert result["method"] == "ocr" and result["text"] == ocr_content
+
+    tiny_path = tmp_path / "tiny.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=100, height=100)
+        page.insert_image(pymupdf.Rect(5, 5, 10, 10), stream=image_data)
+        doc.save(tiny_path)
+    result = extract_page(tiny_path, "pdf", 1, config)
+    assert result["method"] == "digital" and result["text"] == ""

@@ -58,7 +58,7 @@ def run_tesseract(
             env=environment,
             start_new_session=True,
         )
-    except OSError:
+    except (FileNotFoundError, PermissionError):
         raise OcrUnavailable("ocr_engine_unavailable") from None
     try:
         output, errors = process.communicate(timeout=timeout)
