@@ -131,3 +131,18 @@ The 2026-12-21 disposable Docker benchmark measured CER of 0/0 for clean,
 One clean PNG took 0.073 seconds; 1,000 digital PDF pages took 2.654 seconds.
 Peak process RSS was 187.44 MiB after the scan and 192.54 MiB after the PDF.
 These numbers exclude database and queue time.
+
+### Checkpoint A follow-up verification (2026-12-22)
+
+The complete unit suite passed 84 tests with six warnings. The guarded Neon
+integration suite passed 33 tests with six warnings. Docker runtime verification
+passed all seven supported formats, non-root API/worker checks, shared storage,
+multipart streaming, and credential isolation; its UUID test schema was removed.
+The guard received a dummy `DATABASE_URL_DIRECT` environment value so it did not
+read `.env.migrate`. Production migration status is being verified by the
+developer; no production migration or database operation was run here.
+
+The local Tesseract 5.5.6 CER rerun measured raw/whitespace-normalized values of
+0.0370/0.0370 for clean and 3-degree skew scans, and 0.1852/0.1852 for the
+2.5%-noise scan, each with baseline/optional preprocessing equal. Docker runtime
+verification did not measure RQ worker-process RSS.

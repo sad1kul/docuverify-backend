@@ -7,7 +7,7 @@ from redis.exceptions import RedisError
 from rq import Queue
 from rq.exceptions import DuplicateJobError
 from rq.utils import utcparse
-from sqlalchemy import Engine, delete, select, update
+from sqlalchemy import Engine, delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -139,6 +139,19 @@ def recover_job(engine: Engine, config: Settings, job_id: UUID, cutoff: datetime
                     )
                     .values(status="failed", error="Extraction job attempt limit exhausted")
                 )
+                counts = dict(
+                    session.execute(
+                        select(DocumentPage.status, func.count())
+                        .where(DocumentPage.document_id == document.id)
+                        .group_by(DocumentPage.status)
+                    ).all()
+                )
+                extracted = counts.get("extracted", 0)
+                failed = counts.get("failed", 0)
+                document.status = (
+                    "extracted" if not failed else "partially_extracted" if extracted else "failed"
+                )
+                document.error = None if not failed else "Some pages could not be extracted"
             return None
         if job.status == "running" or not job.rq_job_id:
             job.rq_job_id = new_token(config)
@@ -239,6 +252,24 @@ def retry_document(engine: Engine, config: Settings, document_id: UUID):
             job.error = document.error = None
             job.finished_at = None
             job.heartbeat_at = None
+            if job.job_type == "extraction":
+                pages = list(
+                    session.scalars(
+                        select(DocumentPage)
+                        .where(
+                            DocumentPage.document_id == document_id,
+                            DocumentPage.status == "extracting",
+                        )
+                        .with_for_update()
+                    )
+                )
+                for page in pages:
+                    page.status = "pending" if page.attempts < page.max_attempts else "failed"
+                    page.error = (
+                        None
+                        if page.status == "pending"
+                        else "Page attempt limit exhausted after interruption"
+                    )
         if job.job_type == "extraction":
             session.execute(
                 update(DocumentPage)

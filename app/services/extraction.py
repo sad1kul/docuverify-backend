@@ -7,12 +7,13 @@ import pymupdf
 from PIL import Image
 
 from app.core.config import Settings
-from app.services.ocr import render_page_to_image, run_tesseract
+from app.services.ocr import OcrUnavailable, render_page_to_image, run_tesseract
 from app.services.spreadsheet import extract_sheet
 from app.services.storage import IngestionError
 
 
 def _ocr(image: Image.Image, config: Settings):
+    gray = image.convert("L")
     if not config.ocr_preprocessing:
         with tempfile.NamedTemporaryFile(suffix=".png") as temporary:
             image.save(temporary.name)
@@ -23,13 +24,13 @@ def _ocr(image: Image.Image, config: Settings):
                 config.omp_thread_limit,
             )
         if not text:
-            raise IngestionError("unreadable_page")
+            return _empty_or_unreadable(gray, config)
         return text, confidence
     import cv2
     import numpy as np
 
-    gray = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2GRAY)
-    processed = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+    gray_array = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2GRAY)
+    processed = cv2.threshold(gray_array, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
     with tempfile.NamedTemporaryFile(suffix=".png") as temporary:
         Image.fromarray(processed).save(temporary.name)
         text, confidence = run_tesseract(
@@ -38,9 +39,29 @@ def _ocr(image: Image.Image, config: Settings):
             config.ocr_timeout_seconds,
             config.omp_thread_limit,
         )
-    if not text and int(processed.min()) != int(processed.max()):
-        raise IngestionError("unreadable_page")
+    if not text:
+        return _empty_or_unreadable(gray, config)
     return text, confidence
+
+
+def _empty_or_unreadable(gray: Image.Image, config: Settings):
+    pixels = __import__("numpy").asarray(gray)
+    dark_ratio = float((pixels < 250).mean())
+    if dark_ratio <= config.blank_page_ink_ratio:
+        return "", None
+    raise IngestionError("unreadable_page")
+
+
+def _image_coverage(page) -> float:
+    rect = page.rect
+    page_area = max(1.0, rect.width * rect.height)
+    coverage = 0.0
+    for info in page.get_image_info():
+        x0, y0, x1, y1 = info["bbox"]
+        width = max(0.0, min(x1, rect.x1) - max(x0, rect.x0))
+        height = max(0.0, min(y1, rect.y1) - max(y0, rect.y0))
+        coverage += width * height
+    return min(1.0, coverage / page_area)
 
 
 def extract_page(path: Path, file_type: str, page_number: int, config: Settings):
@@ -53,16 +74,14 @@ def extract_page(path: Path, file_type: str, page_number: int, config: Settings)
         with pymupdf.open(path) as document:
             page = document[page_number - 1]
             text = page.get_text().strip()
-            area = max(1, page.rect.width * page.rect.height)
-            raster = any(
-                (item["bbox"][2] - item["bbox"][0]) * (item["bbox"][3] - item["bbox"][1])
-                >= 0.2 * area
-                for item in page.get_image_info()
+            coverage = _image_coverage(page)
+            has_digital_text = (
+                sum(not character.isspace() for character in text) >= config.digital_text_threshold
             )
-            if (
-                sum(not character.isspace() for character in text) < config.digital_text_threshold
-                and raster
-            ):
+            should_ocr = coverage >= config.ocr_image_coverage_ratio or (
+                not has_digital_text and coverage > 0
+            )
+            if should_ocr:
                 image = render_page_to_image(
                     page,
                     config.ocr_render_dpi,
@@ -70,8 +89,13 @@ def extract_page(path: Path, file_type: str, page_number: int, config: Settings)
                     config.ocr_min_dpi,
                     config.ocr_fallback_dpi,
                 )
-                text, confidence = _ocr(image, config)
-                method = "ocr"
+                try:
+                    ocr_text, confidence = _ocr(image, config)
+                except OcrUnavailable:
+                    raise
+                if ocr_text or not has_digital_text:
+                    text = ocr_text
+                    method = "ocr"
             elif not text and page.get_contents():
                 # A page with drawing commands but no readable text needs review.
                 drawings = page.get_drawings()

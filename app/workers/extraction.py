@@ -12,7 +12,7 @@ from app.core.config import Settings, postgres_url
 from app.models import DocumentPage
 from app.services.extraction import extract_page
 from app.services.jobs import dispatch, locked_job, new_token, now
-from app.services.ocr import OcrTimeout
+from app.services.ocr import OcrTimeout, OcrUnavailable
 from app.services.storage import IngestionError, storage_path
 from app.workers.inspection import Heartbeat, LostAttempt, require_attempt
 
@@ -44,6 +44,23 @@ def _claim_job(engine: Engine, job_id: UUID, token: str):
         job.started_at = job.heartbeat_at = now()
         document.status = "extracting"
         job.pages_total = document.page_count
+        pages = list(
+            session.scalars(
+                select(DocumentPage)
+                .where(
+                    DocumentPage.document_id == document.id,
+                    DocumentPage.status == "extracting",
+                )
+                .with_for_update()
+            )
+        )
+        for page in pages:
+            page.status = "pending" if page.attempts < page.max_attempts else "failed"
+            page.error = (
+                None
+                if page.status == "pending"
+                else "Page attempt limit exhausted after interruption"
+            )
         return document, job.attempts
 
 
@@ -114,7 +131,7 @@ def _finish_or_continue(engine, config, job_id, token, attempt):
                 .group_by(DocumentPage.status)
             ).all()
         )
-        pending = statuses.get("pending", 0) + statuses.get("extracting", 0)
+        pending = statuses.get("pending", 0)
         if pending:
             job.status = "queued"
             job.rq_job_id = new_token(config)
@@ -154,6 +171,24 @@ def run_extraction(engine: Engine, config: Settings, job_id: UUID, token: str):
                     continue
                 try:
                     result = extract_page(path, document.file_type, number, config)
+                except OcrUnavailable:
+                    with Session(engine) as session, session.begin():
+                        document, job = locked_job(session, job_id)
+                        require_attempt(job, token, attempt)
+                        page = session.scalar(
+                            select(DocumentPage).where(DocumentPage.id == page_id).with_for_update()
+                        )
+                        if page.status != "extracting":
+                            raise LostAttempt() from None
+                        page.status = "pending"
+                        page.attempts = max(0, page.attempts - 1)
+                        page.error = None
+                        job.status = "failed"
+                        job.error = "ocr_engine_unavailable"
+                        job.finished_at = job.heartbeat_at = now()
+                        document.status = "failed"
+                        document.error = "ocr_engine_unavailable"
+                    return
                 except (IngestionError, ValueError, OcrTimeout) as error:
                     if isinstance(error, IngestionError):
                         reason = error.message
@@ -167,9 +202,19 @@ def run_extraction(engine: Engine, config: Settings, job_id: UUID, token: str):
                         )
                     logger.warning("Page extraction failed (page=%s reason=%s)", number, reason)
                     _save_page(engine, job_id, token, attempt, page_id, error=reason)
-                except Exception:
-                    logger.exception("Unexpected page extraction failure (page=%s)", number)
-                    raise
+                except Exception as error:
+                    error_type = type(error).__name__
+                    logger.error(
+                        "Page extraction failed (page=%s error_type=%s)", number, error_type
+                    )
+                    _save_page(
+                        engine,
+                        job_id,
+                        token,
+                        attempt,
+                        page_id,
+                        error="transient_extraction_error",
+                    )
                 else:
                     _save_page(engine, job_id, token, attempt, page_id, result=result)
             _finish_or_continue(engine, config, job_id, token, attempt)

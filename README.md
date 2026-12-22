@@ -218,6 +218,9 @@ are included with a `[hidden]` marker. XLSX uses cached formula values and does
 not evaluate formulas or macros. Native macOS OCR development requires
 `brew install tesseract`; the Docker worker installs Tesseract `5.5.0-1+b1` and
 English traineddata `1:4.1.0-2` during image build.
+Image-heavy PDF pages are OCRed when summed image coverage reaches 50%; blank
+scans are accepted when dark-pixel ratio is at most 0.0005, while nonblank scans
+that produce no OCR words fail as unreadable.
 
 The current production migration revision was read-only verified as 0003 on
 2026-12-21. Do not run `make migrate` against production during this review.
@@ -245,3 +248,10 @@ with peak process RSS 192.54 MiB. These are extraction-service measurements in
 a disposable Docker process; they exclude PostgreSQL and Redis time. Digital
 PDF timing is not OCR timing. The isolated Docker API/worker pipeline extracted
 all seven formats and removed its test schema after verification.
+
+On 2026-12-22, the local Tesseract 5.5.6 evaluation was rerun with character
+error measured both on raw OCR output and after collapsing whitespace. Raw and
+normalized CER were identical for this fixture: clean 0.0370/0.0370, 3-degree
+skew 0.0370/0.0370, and 2.5% black-pixel noise 0.1852/0.1852 (baseline/optional
+OpenCV preprocessing). This is a separate host run and is not directly
+comparable to the disposable Docker measurements above.

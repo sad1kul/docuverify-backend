@@ -14,6 +14,10 @@ class OcrTimeout(Exception):
     pass
 
 
+class OcrUnavailable(Exception):
+    """The configured OCR engine or language data is unavailable."""
+
+
 def render_page_to_image(
     page, dpi: int, max_pixels: int, min_dpi: int = 100, fallback_dpi: int = 200
 ) -> Image.Image:
@@ -45,31 +49,48 @@ def run_tesseract(
 ) -> tuple[str, float | None]:
     environment = os.environ.copy()
     environment["OMP_THREAD_LIMIT"] = str(omp_limit)
-    process = subprocess.Popen(
-        ["tesseract", str(path), "stdout", "-l", lang, "tsv"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=environment,
-        start_new_session=True,
-    )
     try:
-        output, _ = process.communicate(timeout=timeout)
+        process = subprocess.Popen(
+            ["tesseract", str(path), "stdout", "-l", lang, "tsv"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=environment,
+            start_new_session=True,
+        )
+    except OSError:
+        raise OcrUnavailable("ocr_engine_unavailable") from None
+    try:
+        output, errors = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         os.killpg(process.pid, signal.SIGKILL)
         process.communicate()
         raise OcrTimeout("ocr_timeout") from None
     if process.returncode:
+        if "Failed loading language" in errors or "Error opening data file" in errors:
+            raise OcrUnavailable("ocr_engine_unavailable")
         raise ValueError("ocr_failed")
-    words, confidences = [], []
+    lines: dict[tuple[int, int, int], list[str]] = {}
+    confidences = []
     for line in output.splitlines()[1:]:
         fields = line.split("\t")
         if len(fields) >= 12 and fields[11].strip():
-            words.append(fields[11])
+            try:
+                key = (int(fields[2]), int(fields[3]), int(fields[4]))
+            except ValueError:
+                continue
+            lines.setdefault(key, []).append(fields[11])
             try:
                 value = float(fields[10])
             except ValueError:
                 continue
             if 0 <= value <= 100:
                 confidences.append(value / 100)
-    return " ".join(words), sum(confidences) / len(confidences) if confidences else None
+    grouped: dict[tuple[int, int], list[str]] = {}
+    for (block, paragraph, _line), words in lines.items():
+        grouped.setdefault((block, paragraph), []).append(" ".join(words))
+    blocks: dict[int, list[str]] = {}
+    for (block, _paragraph), paragraph_lines in grouped.items():
+        blocks.setdefault(block, []).append("\n".join(paragraph_lines))
+    text = "\n\n".join("\n".join(paragraphs) for paragraphs in blocks.values())
+    return text, sum(confidences) / len(confidences) if confidences else None

@@ -1,10 +1,9 @@
 from uuid import UUID
 
-import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import DocumentPage, ProcessingJob
+from app.models import Document, DocumentPage, ProcessingJob
 from app.workers.extraction import run_extraction
 from app.workers.inspection import run_inspection
 
@@ -339,10 +338,12 @@ def test_transient_page_attempt_cap_and_all_failed(runtime, monkeypatch):
     assert client.get(f"/api/v1/documents/{document_id}/status").json()["status"] == "failed"
 
 
-def test_unexpected_extraction_and_page_save_errors_propagate(runtime, monkeypatch):
+def test_ordinary_page_exception_continues_to_next_page(runtime, monkeypatch):
+    from tests.synthetic import pdf_bytes
+
     engine, config, client = runtime
     response = client.post(
-        "/api/v1/documents", files={"files": ("unexpected.csv", b"a,b\n1,2\n", "text/csv")}
+        "/api/v1/documents", files={"files": ("ordinary.pdf", pdf_bytes(2), "application/pdf")}
     )
     document_id = UUID(response.json()["results"][0]["document_id"])
     with Session(engine) as session:
@@ -363,25 +364,167 @@ def test_unexpected_extraction_and_page_save_errors_propagate(runtime, monkeypat
         )
         job_id, token = job.id, job.rq_job_id
 
-    from app.workers import extraction
+    def page_extract(_path, _kind, number, _config):
+        if number == 1:
+            raise RuntimeError("synthetic ordinary page error")
+        return {"text": "ok", "sheet_name": None, "method": "digital", "confidence": None}
+
+    monkeypatch.setattr("app.workers.extraction.extract_page", page_extract)
+    run_extraction(engine, config, job_id, token)
+    for _ in range(2):
+        with Session(engine) as session:
+            job = session.get(ProcessingJob, job_id)
+            token = job.rq_job_id
+        run_extraction(engine, config, job_id, token)
+    with Session(engine) as session:
+        pages = list(
+            session.scalars(
+                select(DocumentPage)
+                .where(DocumentPage.document_id == document_id)
+                .order_by(DocumentPage.page_number)
+            )
+        )
+        assert [(page.status, page.error) for page in pages] == [
+            ("failed", "transient_extraction_error"),
+            ("extracted", None),
+        ]
+    assert (
+        client.get(f"/api/v1/documents/{document_id}/status").json()["status"]
+        == "partially_extracted"
+    )
+
+
+def test_missing_ocr_engine_fails_cleanly_and_manual_retry_resumes(runtime, monkeypatch):
+    from app.services.ocr import OcrUnavailable
+    from tests.synthetic import formats
+
+    engine, config, client = runtime
+    png, _ = formats()["png"]
+    response = client.post("/api/v1/documents", files={"files": ("scan.png", png, "image/png")})
+    document_id = UUID(response.json()["results"][0]["document_id"])
+    with Session(engine) as session:
+        inspection = session.scalar(
+            select(ProcessingJob).where(
+                ProcessingJob.document_id == document_id,
+                ProcessingJob.job_type == "inspection",
+            )
+        )
+        inspection_id, inspection_token = inspection.id, inspection.rq_job_id
+    run_inspection(engine, config, inspection_id, inspection_token)
+    with Session(engine) as session:
+        job = session.scalar(
+            select(ProcessingJob).where(
+                ProcessingJob.document_id == document_id,
+                ProcessingJob.job_type == "extraction",
+            )
+        )
+        job_id, token = job.id, job.rq_job_id
 
     monkeypatch.setattr(
-        extraction, "extract_page", lambda *_args: (_ for _ in ()).throw(RuntimeError("bug"))
+        "app.workers.extraction.extract_page", lambda *_: (_ for _ in ()).throw(OcrUnavailable())
     )
-    with pytest.raises(RuntimeError, match="bug"):
-        run_extraction(engine, config, job_id, token)
-    with Session(engine) as session, session.begin():
+    run_extraction(engine, config, job_id, token)
+    with Session(engine) as session:
         page = session.scalar(select(DocumentPage).where(DocumentPage.document_id == document_id))
-        page.status = "pending"
         job = session.get(ProcessingJob, job_id)
-        job.status = "queued"
-        job.rq_job_id = f"{config.rq_queue}-save-error"
+        assert (page.status, page.attempts, job.status, job.error) == (
+            "pending",
+            0,
+            "failed",
+            "ocr_engine_unavailable",
+        )
+
+    retry = client.post(f"/api/v1/documents/{document_id}/retry")
+    assert retry.status_code == 202
+    with Session(engine) as session:
+        job = session.get(ProcessingJob, UUID(retry.json()["id"]))
         token = job.rq_job_id
-    monkeypatch.setattr(extraction, "extract_page", lambda *_args: {"text": "safe"})
+    monkeypatch.setattr(
+        "app.workers.extraction.extract_page",
+        lambda *_: {"text": "recovered", "sheet_name": None, "method": "ocr", "confidence": 0.8},
+    )
+    run_extraction(engine, config, job.id, token)
+    assert client.get(f"/api/v1/documents/{document_id}/status").json()["status"] == "extracted"
 
-    def fail_save(*_args, **_kwargs):
-        raise RuntimeError("db")
 
-    monkeypatch.setattr(extraction, "_save_page", fail_save)
-    with pytest.raises(RuntimeError, match="db"):
-        run_extraction(engine, config, job_id, token)
+def test_exhausted_recovery_preserves_999_successes_and_retry_resumes(runtime, monkeypatch):
+    from datetime import timedelta
+
+    from app.services.jobs import now, recover_job, retry_document
+
+    engine, config, client = runtime
+    response = client.post(
+        "/api/v1/documents", files={"files": ("large.csv", b"a,b\n1,2\n", "text/csv")}
+    )
+    document_id = UUID(response.json()["results"][0]["document_id"])
+    with Session(engine) as session:
+        inspection = session.scalar(
+            select(ProcessingJob).where(
+                ProcessingJob.document_id == document_id,
+                ProcessingJob.job_type == "inspection",
+            )
+        )
+        inspection_id, inspection_token = inspection.id, inspection.rq_job_id
+    run_inspection(engine, config, inspection_id, inspection_token)
+    with Session(engine) as session, session.begin():
+        job = session.scalar(
+            select(ProcessingJob).where(
+                ProcessingJob.document_id == document_id,
+                ProcessingJob.job_type == "extraction",
+            )
+        )
+        document = session.get(Document, document_id)
+        document.page_count = 1000
+        job.attempts = job.max_attempts - 1
+        job.status = "running"
+        job.heartbeat_at = now() - timedelta(seconds=1000)
+        first_page = session.scalar(
+            select(DocumentPage).where(
+                DocumentPage.document_id == document_id,
+                DocumentPage.page_number == 1,
+            )
+        )
+        first_page.status = "extracting"
+        first_page.attempts = first_page.max_attempts
+        session.add_all(
+            DocumentPage(
+                document_id=document_id,
+                page_number=number,
+                attempts=1,
+                max_attempts=3,
+                status="extracted",
+                text="safe",
+                extraction_method="digital",
+            )
+            for number in range(2, 1001)
+        )
+        job_id = job.id
+    assert recover_job(engine, config, job_id, now() - timedelta(seconds=300)) is None
+    with Session(engine) as session:
+        document = session.get(Document, document_id)
+        assert document.status == "partially_extracted"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(DocumentPage)
+                .where(DocumentPage.document_id == document_id, DocumentPage.status == "extracted")
+            )
+            == 999
+        )
+    retry = retry_document(engine, config, document_id)
+    assert retry.status == "queued"
+
+    def recovered(*_args):
+        return {"text": "recovered", "sheet_name": None, "method": "digital", "confidence": None}
+
+    monkeypatch.setattr("app.workers.extraction.extract_page", recovered)
+    run_extraction(engine, config, job_id, retry.rq_job_id)
+    with Session(engine) as session:
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(DocumentPage)
+                .where(DocumentPage.document_id == document_id, DocumentPage.status == "extracted")
+            )
+            == 1000
+        )
