@@ -16,7 +16,7 @@ test:
 	uv run --locked pytest -q tests/unit
 
 integration:
-	uv run --locked python -m tests.guard
+	uv run --locked python -m tests.guard_test_entry
 	uv run --locked pytest -q tests/integration
 
 smoke:

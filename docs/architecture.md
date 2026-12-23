@@ -1,8 +1,9 @@
 # DocuVerify architecture
 
-Phase 2 implements document ingestion and structural inspection. It does not
-extract text, perform OCR, interpret invoices, validate financial data, call an
-LLM, or create embeddings.
+Phase 2 implements document ingestion and structural inspection. Checkpoint A
+extracts page text and Checkpoint B assigns deterministic invoice page ranges.
+It does not extract invoice fields, validate financial data, call an LLM, or
+create embeddings.
 
 ```mermaid
 flowchart LR
@@ -27,6 +28,7 @@ clients must read the database-backed status endpoint.
 erDiagram
     documents ||--o{ document_pages : contains
     documents ||--o{ processing_jobs : processes
+    documents ||--o{ invoice_segments : segments
     documents {
         uuid id PK
         text sha256 UK
@@ -52,9 +54,20 @@ erDiagram
         text rq_job_id UK
         timestamptz heartbeat_at
     }
+    invoice_segments {
+        uuid id PK
+        uuid document_id FK
+        integer segment_index
+        integer page_start
+        integer page_end
+        text status
+        text confidence
+        text source
+    }
 ```
 
-Revision `0002` creates exactly these three tables. Checks enforce checksums,
+Revision `0002` creates the original three tables; revision `0004` adds
+`invoice_segments`. Checks enforce checksums,
 positive sizes/page numbers, processing statuses, confidence bounds and attempt
 limits. A partial unique index allows only one queued/running job of a given type
 per document. All timestamps are timezone-aware. SQLAlchemy updates `updated_at`

@@ -2,6 +2,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import (
+    ARRAY,
     BigInteger,
     CheckConstraint,
     DateTime,
@@ -139,3 +140,30 @@ class ProcessingJob(Timestamps, Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class InvoiceSegment(Timestamps, Base):
+    __tablename__ = "invoice_segments"
+    __table_args__ = (
+        UniqueConstraint("document_id", "segment_index", name="uq_invoice_segments_document_index"),
+        CheckConstraint("page_start >= 1", name="ck_invoice_segments_page_start"),
+        CheckConstraint("page_end >= page_start", name="ck_invoice_segments_page_range"),
+        CheckConstraint(
+            "status IN ('confirmed','needs_review')", name="ck_invoice_segments_status"
+        ),
+        CheckConstraint(
+            "confidence IN ('high','medium','low')", name="ck_invoice_segments_confidence"
+        ),
+        CheckConstraint("source IN ('automatic','manual')", name="ck_invoice_segments_source"),
+        CheckConstraint("cardinality(reasons) >= 1", name="ck_invoice_segments_reasons"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    document_id: Mapped[UUID] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"))
+    segment_index: Mapped[int] = mapped_column(Integer)
+    page_start: Mapped[int] = mapped_column(Integer)
+    page_end: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(Text)
+    confidence: Mapped[str] = mapped_column(Text)
+    reasons: Mapped[list[str]] = mapped_column(ARRAY(Text))
+    invoice_number_hint: Mapped[str | None] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(Text, server_default="automatic")
