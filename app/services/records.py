@@ -90,7 +90,7 @@ def plan_records(
             for row in rows[1:]:
                 if any(cell.strip() for cell in row):
                     records.append(RecordInput(len(records), number, _row_text(row), True))
-        elif rows:
+        else:
             records.append(
                 RecordInput(len(records), number, "".join(_row_text(row) for row in rows), False)
             )

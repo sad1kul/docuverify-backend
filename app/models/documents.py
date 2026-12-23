@@ -102,7 +102,7 @@ class ProcessingJob(Timestamps, Base):
     __tablename__ = "processing_jobs"
     __table_args__ = (
         CheckConstraint(
-            "job_type IN ('inspection','extraction','validation','indexing')",
+            "job_type IN ('inspection','extraction','validation','indexing','field_extraction')",
             name="ck_processing_jobs_type",
         ),
         CheckConstraint(

@@ -76,10 +76,12 @@ def dispatch(engine: Engine, config: Settings, job_id: UUID, token: str) -> bool
                     # Fence an orphaned or terminal RQ entry before redispatching.
                     redis.lrem(queue.key, 0, token)
                     token = job.rq_job_id = new_token(config)
-                worker_path = (
-                    "app.workers.extraction.extract_document"
-                    if getattr(job, "job_type", "inspection") == "extraction"
-                    else "app.workers.inspection.inspect_document"
+                worker_path = {
+                    "extraction": "app.workers.extraction.extract_document",
+                    "field_extraction": "app.workers.fields.extract_fields",
+                }.get(
+                    getattr(job, "job_type", "inspection"),
+                    "app.workers.inspection.inspect_document",
                 )
                 queue.enqueue(
                     worker_path,
@@ -107,6 +109,8 @@ def recover_job(engine: Engine, config: Settings, job_id: UUID, cutoff: datetime
         heartbeat = job.heartbeat_at or job.started_at or job.created_at
         if job.status == "running" and heartbeat > cutoff:
             return None
+        if job.job_type == "field_extraction" and job.status == "running":
+            job.attempts = min(job.max_attempts, job.attempts + 1)
         if job.job_type == "extraction" and job.status == "running":
             job.attempts = min(job.max_attempts, job.attempts + 1)
             pages = list(
@@ -127,8 +131,11 @@ def recover_job(engine: Engine, config: Settings, job_id: UUID, cutoff: datetime
                     else "Page attempt limit exhausted after interruption"
                 )
         if job.attempts >= job.max_attempts:
-            job.status = document.status = "failed"
-            job.error = document.error = f"{job.job_type.capitalize()} attempt limit exhausted"
+            job.status = "failed"
+            job.error = f"{job.job_type.capitalize()} attempt limit exhausted"
+            if job.job_type != "field_extraction":
+                document.status = "failed"
+                document.error = job.error
             job.finished_at = now()
             if job.job_type == "extraction":
                 session.execute(
@@ -156,10 +163,13 @@ def recover_job(engine: Engine, config: Settings, job_id: UUID, cutoff: datetime
         if job.status == "running" or not job.rq_job_id:
             job.rq_job_id = new_token(config)
             job.status = "queued"
-            document.status = "queued" if job.job_type == "inspection" else "extracting"
+            if job.job_type != "field_extraction":
+                document.status = "queued" if job.job_type == "inspection" else "extracting"
             job.heartbeat_at = None
             job.finished_at = None
-            job.error = document.error = None
+            job.error = None
+            if job.job_type != "field_extraction":
+                document.error = None
         return job.rq_job_id
 
 
@@ -167,13 +177,14 @@ def requeue_stale(engine: Engine, config: Settings, document_id: UUID | None = N
     cutoff = now() - timedelta(seconds=config.stale_job_seconds)
     query = select(ProcessingJob.id).where(
         ProcessingJob.status.in_(["queued", "running"]),
-        ProcessingJob.job_type.in_(["inspection", "extraction"]),
+        ProcessingJob.job_type.in_(["inspection", "extraction", "field_extraction"]),
     )
     if document_id:
         query = query.where(ProcessingJob.document_id == document_id)
     with Session(engine) as session:
         upper = session.scalar(query.order_by(ProcessingJob.id.desc()).limit(1))
     if upper is None:
+        _repair_duplicate_markers(engine)
         return 0
     last_id = None
     count = 0
@@ -184,12 +195,22 @@ def requeue_stale(engine: Engine, config: Settings, document_id: UUID | None = N
         with Session(engine) as session:
             candidates = list(session.scalars(page))
         if not candidates:
+            _repair_duplicate_markers(engine)
             return count
         for job_id in candidates:
             token = recover_job(engine, config, job_id, cutoff)
             if token and dispatch(engine, config, job_id, token):
                 count += 1
         last_id = candidates[-1]
+
+
+def _repair_duplicate_markers(engine: Engine) -> None:
+    from app.services.validation import repair_orphaned_duplicates
+
+    try:
+        repair_orphaned_duplicates(engine)
+    except Exception as error:
+        logger.warning("Duplicate repair failed (error_type=%s)", type(error).__name__)
 
 
 def retry_document(engine: Engine, config: Settings, document_id: UUID):

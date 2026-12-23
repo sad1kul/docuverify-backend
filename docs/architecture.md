@@ -1,9 +1,8 @@
 # DocuVerify architecture
 
 Phase 2 implements document ingestion and structural inspection. Checkpoint A
-extracts page text and Checkpoint B assigns deterministic invoice page ranges.
-It does not extract invoice fields, validate financial data, call an LLM, or
-create embeddings.
+extracts page text, Checkpoint B assigns deterministic invoice page ranges, and
+Checkpoint C extracts and validates structured invoice fields with Groq.
 
 ```mermaid
 flowchart LR
@@ -14,6 +13,7 @@ flowchart LR
     Queue --> Worker[RQ worker]
     Worker --> Files
     Worker -->|claim, heartbeat, progress, result| PG
+    Worker -->|bounded untrusted text, schema response| Groq[Groq chat completions]
     Worker -->|startup recovery| Queue
     API -->|explicit retry recovery| Queue
 ```
@@ -29,6 +29,9 @@ erDiagram
     documents ||--o{ document_pages : contains
     documents ||--o{ processing_jobs : processes
     documents ||--o{ invoice_segments : segments
+    invoice_segments ||--o{ invoice_extractions : records
+    invoice_extractions ||--o{ validation_issues : validates
+    invoice_extractions o|--o{ validation_issues : duplicate_peer
     documents {
         uuid id PK
         text sha256 UK
@@ -64,6 +67,29 @@ erDiagram
         text confidence
         text source
     }
+    invoice_extractions {
+        uuid id PK
+        uuid segment_id FK
+        integer record_index
+        text status
+        text source
+        jsonb fields
+        jsonb original_fields
+        text review_status
+        text invoice_number_norm
+        text supplier_name_norm
+        date invoice_date
+        text currency
+        numeric total_amount
+    }
+    validation_issues {
+        uuid id PK
+        uuid extraction_id FK
+        text code
+        text severity
+        uuid related_extraction_id FK
+        jsonb detail
+    }
 ```
 
 Revision `0002` creates the original three tables; revision `0004` adds
@@ -73,10 +99,10 @@ limits. A partial unique index allows only one queued/running job of a given typ
 per document. All timestamps are timezone-aware. SQLAlchemy updates `updated_at`
 on application writes; raw SQL maintenance must explicitly update it.
 
-## Future logical model (six deferred tables)
+## Future logical model (five deferred tables)
 
-The following diagram is a design, **not an implemented migration**. The three
-existing entities are labelled implemented; the remaining six are planned.
+The following diagram is a design, **not an implemented migration**. Its future
+invoice, item, reconciliation and correction entities remain planned.
 
 ```mermaid
 erDiagram
@@ -227,3 +253,44 @@ The isolated migration test creates its own schema and Alembic version table
 after checking the connected Neon database, role, and endpoint. Production was
 observed at revision 0003 on 2026-12-21; earlier revision statements above
 record historical checkpoints.
+
+## Checkpoint C structured extraction
+
+Revision 0005 adds `invoice_extractions` and `validation_issues` and changes only
+`ck_processing_jobs_type` to include `field_extraction`. The existing partial
+unique index is on `(document_id, job_type)` with the predicate
+`status IN ('queued','running')`; therefore it also limits active field
+extraction jobs to one per document. The worker initializes rows idempotently
+under the document lock and processes pending rows by segment and record index.
+The final pass takes the same lock, reinitializes, and completes the job only
+when no pending rows remain. Record writes use no document lock, so key advisory
+locks can serialize duplicate validation without reversing the document/key
+lock order.
+
+Ledger layout is determined per spreadsheet page from the first non-empty row.
+The whole normalized header cell must equal one of the documented invoice
+number labels. Checkpoint A serializes cells with Python's quote-aware CSV
+writer; `split_cells` uses its matching reader. Ledger rows are sent in stable
+chunks with explicit ordinals. Non-ledger sheets remain one invoice record.
+Model responses are schema constrained, but every value is grounded and parsed
+deterministically before persistence. Missing, ungrounded and ambiguous values
+create validation issues rather than failing a structurally valid record.
+
+Duplicate keys are NFKC-normalized supplier and invoice-number pairs. Writes
+lock old and new non-null keys in sorted order before changing records and
+recompute both affected groups. Groups rank persisted rows by creation time and
+ID, then list at most `MAX_DUPLICATE_PEERS` peers. Symmetry is guaranteed only
+when group size is at most `MAX_DUPLICATE_PEERS + 1`; the cap still leaves every
+duplicate under review. Recreating rows after segmentation can change capped
+peer lists. Deleting an automatic segment cascades its extraction rows and
+leaves NULL-related duplicate issue markers for peers. Repair runs after the
+finish transaction, at field-job start/finalization and in queue recovery. It is
+eventually consistent; a stale marker keeps the peer in `needs_review` until
+repair succeeds.
+
+Automatic re-segmentation is skipped if any manual segment or manual extraction
+exists. Manual corrections retain their record index, copy original fields on
+the first edit, and are never overwritten by retries. PUT segments remains
+deferred until a policy exists for migrating extraction rows. There is no
+frontend, embeddings, semantic search or live model test. Extraction accuracy
+has not been measured against real data; that work is deferred to Checkpoint D.

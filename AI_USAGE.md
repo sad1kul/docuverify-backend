@@ -185,3 +185,15 @@ unit tests and six warnings; Ruff, formatting and all Gitleaks scans passed.
 `make check` passed with 84 unit tests. Ruff, formatting, and all Gitleaks scans
 passed. Six warnings were printed: five PyMuPDF deprecation warnings and one
 Pillow corrupt EXIF warning.
+
+### Checkpoint C structured extraction
+
+Structured extraction sends synthetic or user-provided invoice text to Groq's
+chat-completions API using the configured model (default `gpt-oss-120b`). The
+request contains the selected page windows for ordinary invoices or serialized
+ledger rows in bounded chunks. Text is delimited as untrusted data, tools are
+disabled, temperature is zero, and the response uses a strict JSON schema. The
+Groq key is read from `GROQ_API_KEY` and is not logged. Unit and integration
+tests inject fake transports and use synthetic invoice text only; they never
+call Groq. No model accuracy has been measured against real invoices; that
+evaluation is deferred to Checkpoint D.

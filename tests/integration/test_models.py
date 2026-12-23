@@ -177,7 +177,7 @@ def test_invoice_extraction_and_issue_constraints(schema_db):
         ]:
             with pytest.raises(IntegrityError), conn.begin_nested():
                 conn.execute(insert(InvoiceExtraction).values(**(base | changes)))
-        for key in ("status", "source", "fields", "review_status"):
+        for key in ("segment_id", "record_index", "status", "source", "fields", "review_status"):
             values = base | {
                 "status": "pending",
                 "source": "llm",
@@ -186,7 +186,17 @@ def test_invoice_extraction_and_issue_constraints(schema_db):
             }
             values[key] = None
             with pytest.raises(IntegrityError), conn.begin_nested():
-                conn.execute(insert(InvoiceExtraction).values(**values))
+                if key == "fields":
+                    conn.execute(
+                        text(
+                            "INSERT INTO invoice_extractions "
+                            "(segment_id,record_index,status,source,fields,review_status) "
+                            "VALUES (:segment,2,'pending','llm',NULL,'needs_review')"
+                        ),
+                        {"segment": segment},
+                    )
+                else:
+                    conn.execute(insert(InvoiceExtraction).values(**values))
         completed = conn.scalar(
             insert(InvoiceExtraction)
             .values(
@@ -218,6 +228,25 @@ def test_invoice_extraction_and_issue_constraints(schema_db):
         ]:
             with pytest.raises(IntegrityError), conn.begin_nested():
                 conn.execute(insert(ValidationIssue).values(**(issue_values | changes)))
+        for key in ("extraction_id", "code", "severity", "detail"):
+            values = issue_values | {key: None}
+            try:
+                with conn.begin_nested():
+                    if key == "detail":
+                        conn.execute(
+                            text(
+                                "INSERT INTO validation_issues "
+                                "(extraction_id,code,severity,detail) "
+                                "VALUES (:id,'missing_required_field','error',NULL)"
+                            ),
+                            {"id": extraction},
+                        )
+                    else:
+                        conn.execute(insert(ValidationIssue).values(**values))
+            except IntegrityError:
+                pass
+            else:
+                pytest.fail(f"validation_issues.{key} accepted NULL")
         conn.execute(delete(InvoiceExtraction).where(InvoiceExtraction.id == completed))
         assert (
             conn.scalar(
@@ -229,3 +258,5 @@ def test_invoice_extraction_and_issue_constraints(schema_db):
         )
         conn.execute(delete(InvoiceExtraction).where(InvoiceExtraction.id == extraction))
         assert conn.scalar(select(ValidationIssue.id).where(ValidationIssue.id == issue)) is None
+        conn.execute(delete(Document).where(Document.id == doc))
+        assert conn.scalar(select(InvoiceSegment.id).where(InvoiceSegment.id == segment)) is None
