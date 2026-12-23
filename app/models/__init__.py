@@ -1,3 +1,17 @@
-from app.models.documents import Document, DocumentPage, InvoiceSegment, ProcessingJob
+from app.models.documents import (
+    Document,
+    DocumentPage,
+    InvoiceExtraction,
+    InvoiceSegment,
+    ProcessingJob,
+    ValidationIssue,
+)
 
-__all__ = ["Document", "DocumentPage", "InvoiceSegment", "ProcessingJob"]
+__all__ = [
+    "Document",
+    "DocumentPage",
+    "InvoiceExtraction",
+    "InvoiceSegment",
+    "ProcessingJob",
+    "ValidationIssue",
+]

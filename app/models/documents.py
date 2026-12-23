@@ -5,16 +5,19 @@ from sqlalchemy import (
     ARRAY,
     BigInteger,
     CheckConstraint,
+    Date,
     DateTime,
     Float,
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     Text,
     UniqueConstraint,
     func,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -167,3 +170,94 @@ class InvoiceSegment(Timestamps, Base):
     reasons: Mapped[list[str]] = mapped_column(ARRAY(Text))
     invoice_number_hint: Mapped[str | None] = mapped_column(Text)
     source: Mapped[str] = mapped_column(Text, server_default="automatic")
+
+
+class InvoiceExtraction(Timestamps, Base):
+    __tablename__ = "invoice_extractions"
+    __table_args__ = (
+        UniqueConstraint(
+            "segment_id", "record_index", name="uq_invoice_extractions_segment_record"
+        ),
+        CheckConstraint("record_index >= 0", name="ck_invoice_extractions_record_index"),
+        CheckConstraint(
+            "status IN ('pending','completed','failed','skipped')",
+            name="ck_invoice_extractions_status",
+        ),
+        CheckConstraint("source IN ('llm','manual')", name="ck_invoice_extractions_source"),
+        CheckConstraint(
+            "review_status IN ('valid','needs_review')", name="ck_invoice_extractions_review_status"
+        ),
+        CheckConstraint(
+            "status <> 'completed' OR source <> 'llm' OR "
+            "(model IS NOT NULL AND prompt_version IS NOT NULL)",
+            name="ck_invoice_extractions_completed_model",
+        ),
+        CheckConstraint(
+            "(status IN ('failed','skipped')) = (error_code IS NOT NULL)",
+            name="ck_invoice_extractions_error_presence",
+        ),
+        CheckConstraint(
+            "error_code IS NULL OR error_code IN ('llm_invalid_response','llm_rate_limited',"
+            "'llm_unavailable','llm_timeout','segment_too_large','too_many_records')",
+            name="ck_invoice_extractions_error_code",
+        ),
+        Index(
+            "ix_invoice_extractions_supplier_invoice", "supplier_name_norm", "invoice_number_norm"
+        ),
+        Index("ix_invoice_extractions_invoice_date", "invoice_date"),
+        Index("ix_invoice_extractions_currency", "currency"),
+        Index("ix_invoice_extractions_total_amount", "total_amount"),
+        Index("ix_invoice_extractions_review_status", "review_status"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    segment_id: Mapped[UUID] = mapped_column(ForeignKey("invoice_segments.id", ondelete="CASCADE"))
+    record_index: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(Text, server_default="pending")
+    error_code: Mapped[str | None] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(Text, server_default="llm")
+    fields: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    original_fields: Mapped[dict | None] = mapped_column(JSONB)
+    model: Mapped[str | None] = mapped_column(Text)
+    prompt_version: Mapped[str | None] = mapped_column(Text)
+    review_status: Mapped[str] = mapped_column(Text, server_default="needs_review")
+    invoice_number_norm: Mapped[str | None] = mapped_column(Text)
+    supplier_name_norm: Mapped[str | None] = mapped_column(Text)
+    invoice_date: Mapped[object | None] = mapped_column(Date)
+    currency: Mapped[str | None] = mapped_column(Text)
+    total_amount: Mapped[object | None] = mapped_column(Numeric(18, 4))
+
+
+class ValidationIssue(Base):
+    __tablename__ = "validation_issues"
+    __table_args__ = (
+        CheckConstraint(
+            "code IN ('missing_required_field','invalid_currency','totals_mismatch',"
+            "'line_items_sum_mismatch','duplicate_invoice','duplicate_invoice_value_mismatch',"
+            "'missing_customer_name','line_amount_mismatch','negative_amount','ambiguous_date',"
+            "'value_not_found_in_text','segment_partially_sent','low_ocr_confidence',"
+            "'segment_needs_review')",
+            name="ck_validation_issues_code",
+        ),
+        CheckConstraint("severity IN ('error','warning')", name="ck_validation_issues_severity"),
+        Index("ix_validation_issues_extraction", "extraction_id"),
+        Index(
+            "ix_validation_issues_orphan_duplicates",
+            "extraction_id",
+            postgresql_where=text(
+                "related_extraction_id IS NULL AND code IN "
+                "('duplicate_invoice','duplicate_invoice_value_mismatch')"
+            ),
+        ),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    extraction_id: Mapped[UUID] = mapped_column(
+        ForeignKey("invoice_extractions.id", ondelete="CASCADE")
+    )
+    code: Mapped[str] = mapped_column(Text)
+    severity: Mapped[str] = mapped_column(Text)
+    field: Mapped[str | None] = mapped_column(Text)
+    related_extraction_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("invoice_extractions.id", ondelete="SET NULL")
+    )
+    detail: Mapped[dict] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
