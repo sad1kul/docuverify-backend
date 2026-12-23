@@ -73,13 +73,15 @@ def _row_payload(row):
 
 
 @router.get("/documents/{document_id}/segments", response_model=list[SegmentResponse])
-def list_segments(document_id: UUID, request: Request):
+def list_segments(document_id: UUID, request: Request, limit: Limit = 20, offset: Offset = 0):
     with Session(request.app.state.document_engine) as session:
         _document(session, document_id)
         segments = session.scalars(
             select(InvoiceSegment)
             .where(InvoiceSegment.document_id == document_id)
             .order_by(InvoiceSegment.segment_index)
+            .offset(offset)
+            .limit(limit)
         )
         return [SegmentResponse.model_validate(segment) for segment in segments]
 

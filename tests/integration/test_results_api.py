@@ -162,6 +162,14 @@ def test_results_api_filters_all_pagination_routes_and_patch_null_semantics(runt
     assert document_page.json()["items"][0]["id"] == str(second)
     segments = client.get(f"/api/v1/documents/{doc_a}/segments")
     assert segments.status_code == 200 and len(segments.json()) == 2
+    segment_page = client.get(
+        f"/api/v1/documents/{doc_a}/segments", params={"limit": 1, "offset": 1}
+    )
+    assert segment_page.status_code == 200
+    assert [item["segment_index"] for item in segment_page.json()] == [2]
+    assert (
+        client.get(f"/api/v1/documents/{doc_a}/segments", params={"limit": 101}).status_code == 422
+    )
     detail = client.get(f"/api/v1/extractions/{first}")
     assert detail.status_code == 200
     assert detail.json()["issues"][0]["code"] == "missing_required_field"
