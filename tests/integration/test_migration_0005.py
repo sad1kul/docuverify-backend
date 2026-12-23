@@ -51,14 +51,14 @@ def test_structured_extraction_migration_round_trip_and_active_downgrade_refusal
             assert conn.scalar(
                 text("SELECT to_regclass(:t)"), {"t": f"{schema}.invoice_extractions"}
             )
-            check = conn.execute(
+            check_before = conn.execute(
                 text(
                     "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
                     "WHERE conrelid='processing_jobs'::regclass "
                     "AND conname='ck_processing_jobs_type'"
                 )
             ).scalar_one()
-            assert "field_extraction" in check
+            assert "field_extraction" in check_before
             doc = conn.scalar(
                 insert(Document)
                 .values(
@@ -93,10 +93,46 @@ def test_structured_extraction_migration_round_trip_and_active_downgrade_refusal
             count = conn.scalar(
                 text("SELECT count(*) FROM processing_jobs WHERE job_type='field_extraction'")
             )
-            assert count == 1
+            queued = conn.scalar(
+                text("SELECT status FROM processing_jobs WHERE job_type='field_extraction'")
+            )
+            assert count == 1 and queued == "queued"
             assert conn.scalar(
                 text("SELECT to_regclass(:t)"), {"t": f"{schema}.invoice_extractions"}
             )
+            assert conn.scalar(text("SELECT to_regclass(:t)"), {"t": f"{schema}.validation_issues"})
+            check_after_queued_refusal = conn.execute(
+                text(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conrelid='processing_jobs'::regclass "
+                    "AND conname='ck_processing_jobs_type'"
+                )
+            ).scalar_one()
+            assert check_after_queued_refusal == check_before
+            conn.execute(
+                text(
+                    "UPDATE processing_jobs SET status='running' WHERE job_type='field_extraction'"
+                )
+            )
+            with pytest.raises(RuntimeError, match="field_extraction job is queued or running"):
+                with conn.begin_nested(), Operations.context(MigrationContext.configure(conn)):
+                    revision.downgrade()
+            running = conn.execute(
+                text("SELECT status FROM processing_jobs WHERE job_type='field_extraction'")
+            ).scalar_one()
+            assert running == "running"
+            check_after_running_refusal = conn.execute(
+                text(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conrelid='processing_jobs'::regclass "
+                    "AND conname='ck_processing_jobs_type'"
+                )
+            ).scalar_one()
+            assert check_after_running_refusal == check_before
+            assert conn.scalar(
+                text("SELECT to_regclass(:t)"), {"t": f"{schema}.invoice_extractions"}
+            )
+            assert conn.scalar(text("SELECT to_regclass(:t)"), {"t": f"{schema}.validation_issues"})
             conn.execute(
                 text(
                     "UPDATE processing_jobs SET status='completed' "

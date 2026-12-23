@@ -247,6 +247,29 @@ def test_invoice_extraction_and_issue_constraints(schema_db):
                 pass
             else:
                 pytest.fail(f"validation_issues.{key} accepted NULL")
+        failed_id = conn.scalar(
+            insert(InvoiceExtraction)
+            .values(
+                segment_id=segment,
+                record_index=2,
+                status="failed",
+                error_code="llm_timeout",
+                review_status="needs_review",
+            )
+            .returning(InvoiceExtraction.id)
+        )
+        skipped_id = conn.scalar(
+            insert(InvoiceExtraction)
+            .values(
+                segment_id=segment,
+                record_index=3,
+                status="skipped",
+                error_code="too_many_records",
+                review_status="needs_review",
+            )
+            .returning(InvoiceExtraction.id)
+        )
+        assert failed_id is not None and skipped_id is not None
         conn.execute(delete(InvoiceExtraction).where(InvoiceExtraction.id == completed))
         assert (
             conn.scalar(

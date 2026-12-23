@@ -166,7 +166,8 @@ def _parse_date(original: str) -> tuple[date | None, bool]:
     if re.fullmatch(r"\d{4}([-/.])\d{2}\1\d{2}", value):
         pieces = re.split(r"[-/.]", value)
         try:
-            return date(*(int(x) for x in pieces)), False
+            parsed = date(*(int(x) for x in pieces))
+            return (parsed if 1900 <= parsed.year <= 2100 else None), False
         except ValueError:
             return None, False
     months = {
