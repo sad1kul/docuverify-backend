@@ -1241,6 +1241,17 @@ def test_duplicate_key_writes_are_serialized_for_twenty_races(runtime):
         assert all(row.detail == {"group_size": 2} for row in issues)
 
 
+def test_three_member_duplicate_group_has_two_peer_issues_per_record(runtime):
+    engine, _config, _client = runtime
+    ids = create_duplicate_group(engine, 3, id_base=400_000)
+    issues = [row for row in duplicate_pairs(engine, ids) if row[2] == "duplicate_invoice"]
+    counts = {extraction_id: 0 for extraction_id in ids}
+    for extraction_id, _peer_id, _code, detail in issues:
+        counts[extraction_id] += 1
+        assert detail == {"group_size": 3}
+    assert counts == {extraction_id: 2 for extraction_id in ids}
+
+
 def test_manual_key_change_recomputes_old_and_new_duplicate_groups(runtime):
     engine, _config, _client = runtime
     ids = []
