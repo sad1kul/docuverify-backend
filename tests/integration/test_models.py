@@ -171,7 +171,12 @@ def test_invoice_extraction_and_issue_constraints(schema_db):
             {"status": "failed"},
             {"status": "skipped"},
             {"status": "failed", "error_code": "unknown"},
-            {"status": "completed", "error_code": "llm_timeout"},
+            {
+                "status": "completed",
+                "error_code": "llm_timeout",
+                "model": "fake-model",
+                "prompt_version": "test-v1",
+            },
             {"status": "pending", "error_code": "llm_timeout"},
             {"segment_id": uuid4()},
         ]:
