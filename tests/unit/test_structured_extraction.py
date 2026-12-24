@@ -1,3 +1,5 @@
+import io
+import logging
 from decimal import Decimal
 from urllib.error import HTTPError
 
@@ -8,6 +10,7 @@ from app.core.config import Settings
 from app.services.structured_extraction import (
     ModelFailure,
     _parse_date,
+    _transport,
     model_response,
     parse_decimal,
     send_pages,
@@ -625,3 +628,56 @@ def test_invalid_json_is_structural_and_missing_key_is_unavailable():
     with pytest.raises(ModelFailure) as failure:
         model_response(without_key, [{"text": "synthetic"}])
     assert failure.value.code == "llm_unavailable"
+
+
+def test_transport_sets_application_user_agent_and_keeps_authorization(monkeypatch):
+    config = Settings(
+        _env_file=None,
+        database_url=SecretStr("postgresql://example.invalid/db"),
+        groq_api_key=SecretStr("synthetic-test-key"),
+    )
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        captured["request"] = request
+        captured["timeout"] = timeout
+        return io.BytesIO(b"{}")
+
+    monkeypatch.setattr("app.services.structured_extraction.urlopen", fake_urlopen)
+    assert _transport(config, {"test": "payload"}) == {}
+
+    request = captured["request"]
+    user_agent = request.get_header("User-agent")
+    assert user_agent == "DocuVerify/1.0"
+    assert not user_agent.startswith("Python-urllib/")
+    assert request.get_header("Authorization") == "Bearer synthetic-test-key"
+
+
+def test_http_error_logs_only_status_code(monkeypatch, caplog):
+    config = Settings(
+        _env_file=None,
+        database_url=SecretStr("postgresql://example.invalid/db"),
+        groq_api_key=SecretStr("synthetic-key-sentinel"),
+        llm_max_retries=0,
+    )
+    document_text = "PRIVATE_DOCUMENT_SENTINEL"
+    response_body = "PRIVATE_RESPONSE_BODY_SENTINEL"
+
+    def fail_request(_request, timeout):
+        raise HTTPError(
+            "https://groq.test",
+            403,
+            "forbidden",
+            {},
+            io.BytesIO(response_body.encode()),
+        )
+
+    monkeypatch.setattr("app.services.structured_extraction.urlopen", fail_request)
+    with caplog.at_level(logging.WARNING, logger="app.services.structured_extraction"):
+        with pytest.raises(ModelFailure) as failure:
+            model_response(config, [{"text": document_text}])
+
+    assert failure.value.code == "llm_unavailable"
+    assert [record.getMessage() for record in caplog.records] == ["Groq request failed status=403"]
+    for private_value in ("synthetic-key-sentinel", document_text, response_body):
+        assert private_value not in caplog.text

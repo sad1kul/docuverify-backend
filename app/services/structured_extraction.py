@@ -273,6 +273,7 @@ def _transport(config: Settings, payload: dict) -> dict:
         headers={
             "Authorization": f"Bearer {config.groq_api_key.get_secret_value()}",
             "Content-Type": "application/json",
+            "User-Agent": "DocuVerify/1.0",
         },
         method="POST",
     )
@@ -368,6 +369,7 @@ def model_response(
                 raise ModelFailure("llm_invalid_response")
             return by_index
         except HTTPError as error:
+            logger.warning("Groq request failed status=%s", error.code)
             if error.code == 429:
                 last = "llm_rate_limited"
             elif 500 <= error.code <= 599:
