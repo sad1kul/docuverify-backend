@@ -9,12 +9,19 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 from app.core.config import Settings, postgres_url
-from app.models import DocumentPage, InvoiceSegment
+from app.models import (
+    DocumentPage,
+    InvoiceExtraction,
+    InvoiceSegment,
+    ProcessingJob,
+)
 from app.services.extraction import extract_page
+from app.services.field_records import initialize_records
 from app.services.jobs import dispatch, locked_job, new_token, now
 from app.services.ocr import OcrTimeout, OcrUnavailable
 from app.services.segmentation import TEXT_WINDOW_CHARS, segment_pages, window_text
 from app.services.storage import IngestionError, storage_path
+from app.services.validation import repair_orphaned_duplicates
 from app.workers.inspection import Heartbeat, LostAttempt, require_attempt
 
 logger = logging.getLogger(__name__)
@@ -122,6 +129,8 @@ def _save_page(engine, job_id, token, attempt, page_id, result=None, error=None)
 
 
 def _finish_or_continue(engine, config, job_id, token, attempt):
+    followup = None
+    segmentation_replaced = False
     with Session(engine) as session, session.begin():
         document, job = locked_job(session, job_id)
         require_attempt(job, token, attempt)
@@ -150,7 +159,8 @@ def _finish_or_continue(engine, config, job_id, token, attempt):
             if not failed:
                 try:
                     with session.begin_nested():
-                        manual = session.scalar(
+                        rewrote_segments = False
+                        manual_segment = session.scalar(
                             select(InvoiceSegment.id)
                             .where(
                                 InvoiceSegment.document_id == document.id,
@@ -158,8 +168,17 @@ def _finish_or_continue(engine, config, job_id, token, attempt):
                             )
                             .limit(1)
                         )
-                        if manual:
-                            logger.info("Segmentation skipped because manual segments exist")
+                        manual_extraction = session.scalar(
+                            select(InvoiceExtraction.id)
+                            .join(InvoiceSegment, InvoiceExtraction.segment_id == InvoiceSegment.id)
+                            .where(
+                                InvoiceSegment.document_id == document.id,
+                                InvoiceExtraction.source == "manual",
+                            )
+                            .limit(1)
+                        )
+                        if manual_segment or manual_extraction:
+                            logger.info("Segmentation skipped to preserve manual corrections")
                         else:
                             rows = session.execute(
                                 select(
@@ -187,9 +206,43 @@ def _finish_or_continue(engine, config, job_id, token, attempt):
                             )
                             for draft in drafts:
                                 session.add(InvoiceSegment(document_id=document.id, **draft))
+                            rewrote_segments = True
+                        if session.scalar(
+                            select(InvoiceSegment.id)
+                            .where(InvoiceSegment.document_id == document.id)
+                            .limit(1)
+                        ) and initialize_records(session, document.id):
+                            active = session.scalar(
+                                select(ProcessingJob.id)
+                                .where(
+                                    ProcessingJob.document_id == document.id,
+                                    ProcessingJob.job_type == "field_extraction",
+                                    ProcessingJob.status.in_(["queued", "running"]),
+                                )
+                                .limit(1)
+                            )
+                            if not active:
+                                field_job = ProcessingJob(
+                                    document_id=document.id,
+                                    job_type="field_extraction",
+                                    max_attempts=config.max_job_attempts,
+                                    rq_job_id=new_token(config),
+                                )
+                                session.add(field_job)
+                                session.flush()
+                                followup = (field_job.id, field_job.rq_job_id)
+                    if rewrote_segments:
+                        segmentation_replaced = True
                 except Exception as error:
                     logger.warning("Segmentation failed (error_type=%s)", type(error).__name__)
             next_token = None
+    if followup:
+        dispatch(engine, config, *followup)
+    if segmentation_replaced:
+        try:
+            repair_orphaned_duplicates(engine)
+        except Exception as error:
+            logger.warning("Duplicate repair failed (error_type=%s)", type(error).__name__)
     if next_token:
         dispatch(engine, config, job_id, next_token)
 

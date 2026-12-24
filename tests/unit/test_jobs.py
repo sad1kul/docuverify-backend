@@ -90,6 +90,15 @@ def test_dispatch_preserves_healthy_job_and_rejects_superseded_token(dispatch_ca
     queue.enqueue.assert_not_called()
 
 
+def test_dispatch_uses_field_extraction_worker(dispatch_case, monkeypatch):
+    config, job, queue = dispatch_case
+    job.job_type = "field_extraction"
+    monkeypatch.setattr(jobs, "queue_state", lambda *args: (False, False))
+    job_id = uuid4()
+    assert jobs.dispatch(None, config, job_id, "original")
+    assert queue.enqueue.call_args.args[0] == "app.workers.fields.extract_fields"
+
+
 def test_default_stale_threshold_exceeds_ocr_timeout_with_margin():
     from pydantic import SecretStr
 

@@ -7,7 +7,14 @@ from sqlalchemy import delete, func, insert, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
 from app.db.base import Base
-from app.models import Document, DocumentPage, ProcessingJob
+from app.models import (
+    Document,
+    DocumentPage,
+    InvoiceExtraction,
+    InvoiceSegment,
+    ProcessingJob,
+    ValidationIssue,
+)
 from tests.migrations import migrate
 
 
@@ -113,6 +120,8 @@ def test_actual_migration_and_metadata(schema_db):
             "document_pages",
             "processing_jobs",
             "invoice_segments",
+            "invoice_extractions",
+            "validation_issues",
         }
         assert compare_metadata(MigrationContext.configure(conn), Base.metadata) == []
         for table in Base.metadata.sorted_tables:
@@ -125,3 +134,157 @@ def test_actual_migration_and_metadata(schema_db):
         assert inspect(conn).get_table_names(schema=schema) == []
         migrate(conn)
         assert conn.scalar(text("SELECT count(*) FROM documents")) == 0
+
+
+def test_invoice_extraction_and_issue_constraints(schema_db):
+    engine, _ = schema_db
+    with engine.begin() as conn:
+        doc = add_document(conn)
+        segment = conn.scalar(
+            insert(InvoiceSegment)
+            .values(
+                document_id=doc,
+                segment_index=1,
+                page_start=1,
+                page_end=1,
+                status="confirmed",
+                confidence="high",
+                reasons=["header_and_number_found"],
+            )
+            .returning(InvoiceSegment.id)
+        )
+        base = {"segment_id": segment, "record_index": 0}
+        extraction = conn.scalar(
+            insert(InvoiceExtraction).values(**base).returning(InvoiceExtraction.id)
+        )
+        row = conn.execute(
+            select(InvoiceExtraction).where(InvoiceExtraction.id == extraction)
+        ).one()
+        assert row.status == "pending" and row.source == "llm" and row.fields == {}
+        assert row.review_status == "needs_review" and row.error_code is None
+        for changes in [
+            {"record_index": -1},
+            {"status": "bad"},
+            {"source": "bad"},
+            {"review_status": "bad"},
+            {"status": "completed"},
+            {"status": "failed"},
+            {"status": "skipped"},
+            {"status": "failed", "error_code": "unknown"},
+            {
+                "status": "completed",
+                "error_code": "llm_timeout",
+                "model": "fake-model",
+                "prompt_version": "test-v1",
+            },
+            {"status": "pending", "error_code": "llm_timeout"},
+            {"segment_id": uuid4()},
+        ]:
+            with pytest.raises(IntegrityError), conn.begin_nested():
+                conn.execute(insert(InvoiceExtraction).values(**(base | changes)))
+        for key in ("segment_id", "record_index", "status", "source", "fields", "review_status"):
+            values = base | {
+                "status": "pending",
+                "source": "llm",
+                "fields": {},
+                "review_status": "needs_review",
+            }
+            values[key] = None
+            with pytest.raises(IntegrityError), conn.begin_nested():
+                if key == "fields":
+                    conn.execute(
+                        text(
+                            "INSERT INTO invoice_extractions "
+                            "(segment_id,record_index,status,source,fields,review_status) "
+                            "VALUES (:segment,2,'pending','llm',NULL,'needs_review')"
+                        ),
+                        {"segment": segment},
+                    )
+                else:
+                    conn.execute(insert(InvoiceExtraction).values(**values))
+        completed = conn.scalar(
+            insert(InvoiceExtraction)
+            .values(
+                **(base | {"record_index": 1}),
+                status="completed",
+                model="fake",
+                prompt_version="test",
+            )
+            .returning(InvoiceExtraction.id)
+        )
+        issue_values = {
+            "extraction_id": extraction,
+            "code": "missing_required_field",
+            "severity": "error",
+            "detail": {},
+        }
+        issue = conn.scalar(
+            insert(ValidationIssue).values(**issue_values).returning(ValidationIssue.id)
+        )
+        peer_issue = conn.scalar(
+            insert(ValidationIssue)
+            .values(**(issue_values | {"related_extraction_id": completed}))
+            .returning(ValidationIssue.id)
+        )
+        for changes in [
+            {"code": "unknown"},
+            {"severity": "bad"},
+            {"extraction_id": uuid4()},
+        ]:
+            with pytest.raises(IntegrityError), conn.begin_nested():
+                conn.execute(insert(ValidationIssue).values(**(issue_values | changes)))
+        for key in ("extraction_id", "code", "severity", "detail"):
+            values = issue_values | {key: None}
+            try:
+                with conn.begin_nested():
+                    if key == "detail":
+                        conn.execute(
+                            text(
+                                "INSERT INTO validation_issues "
+                                "(extraction_id,code,severity,detail) "
+                                "VALUES (:id,'missing_required_field','error',NULL)"
+                            ),
+                            {"id": extraction},
+                        )
+                    else:
+                        conn.execute(insert(ValidationIssue).values(**values))
+            except IntegrityError:
+                pass
+            else:
+                pytest.fail(f"validation_issues.{key} accepted NULL")
+        failed_id = conn.scalar(
+            insert(InvoiceExtraction)
+            .values(
+                segment_id=segment,
+                record_index=2,
+                status="failed",
+                error_code="llm_timeout",
+                review_status="needs_review",
+            )
+            .returning(InvoiceExtraction.id)
+        )
+        skipped_id = conn.scalar(
+            insert(InvoiceExtraction)
+            .values(
+                segment_id=segment,
+                record_index=3,
+                status="skipped",
+                error_code="too_many_records",
+                review_status="needs_review",
+            )
+            .returning(InvoiceExtraction.id)
+        )
+        assert failed_id is not None and skipped_id is not None
+        conn.execute(delete(InvoiceExtraction).where(InvoiceExtraction.id == completed))
+        assert (
+            conn.scalar(
+                select(ValidationIssue.related_extraction_id).where(
+                    ValidationIssue.id == peer_issue
+                )
+            )
+            is None
+        )
+        conn.execute(delete(InvoiceExtraction).where(InvoiceExtraction.id == extraction))
+        assert conn.scalar(select(ValidationIssue.id).where(ValidationIssue.id == issue)) is None
+        conn.execute(delete(Document).where(Document.id == doc))
+        assert conn.scalar(select(InvoiceSegment.id).where(InvoiceSegment.id == segment)) is None

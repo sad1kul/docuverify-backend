@@ -321,6 +321,72 @@ endpoint and compares it with the runtime URL and any existing
 `DATABASE_URL_DIRECT` value. If that variable is absent, the test harness sets a
 dummy URL and does not load `.env.migrate`; it never overwrites an existing value.
 
+## Checkpoint C structured extraction
+
+Revision 0005 adds `invoice_extractions` and `validation_issues`, then expands
+`ck_processing_jobs_type` with `field_extraction`. Apply 0005 to production before
+deploying this code. Downgrade refuses while a field extraction job is queued or
+running; terminal field extraction jobs are removed before the tables and type
+constraint are restored.
+
+Only documents in `extracted` can be processed. PDFs and images have one record
+per segment at index 0. CSV, XLS, and XLSX pages are sheets. Checkpoint A stores
+each row using Python's quote-aware CSV writer; `split_cells` reads that exact
+format. The first non-empty row is the header. A sheet is a ledger when a whole
+header cell, after Unicode normalization and removal of one trailing colon,
+equals `Invoice No`, `Invoice No.`, `Invoice Number`, `Invoice #`, `Inv No`,
+`Inv. #`, or `Tax Invoice No` without regard to case. Otherwise it is one
+single-invoice record. Ledger data rows and single-invoice sheets receive
+increasing ordinals across the segment in page order. Ledger calls use chunks of
+25 rows. A segment with more than 500 records becomes one skipped row with
+`too_many_records`; a PDF segment above 40 pages is skipped with
+`segment_too_large`.
+
+The Groq chat-completions request uses the configured model (default
+`gpt-oss-120b`), temperature zero, a fixed token bound and a strict JSON schema.
+The API key is read from `GROQ_API_KEY`; tests use injected fake transports and
+synthetic text. At most eight pages are sent in full. Longer segments up to 40
+pages send their first and last four pages. Each page is limited to its first
+and last 3,000 characters. Omitted or truncated content creates the
+`segment_partially_sent` warning. A wrong JSON type, missing key, invalid JSON,
+or wrong ledger ordinals fails a record. Ungrounded or unparseable values remain
+completed as null and receive `value_not_found_in_text` plus any applicable
+required-field error. Amounts stay decimal strings and are parsed with
+`Decimal`; date parsing follows the documented English date forms and rejects
+ambiguous day/month values.
+
+Extraction rows are `pending`, `completed`, `failed`, or `skipped`. Failed and
+skipped rows carry a fixed error code. Workers preserve completed rows and
+continue after record errors; the field job completes once no pending rows
+remain. Infrastructure failure fails the job without changing the extracted
+document. POST `/api/v1/documents/{id}/extraction/retry` creates a new job after
+resetting failed LLM rows. Manual rows, completed rows, and skipped rows remain
+untouched. PATCH `/api/v1/extractions/{id}` copies the pre-edit fields on the
+first manual edit, applies explicit nulls, and revalidates the record.
+
+The versioned results API provides document segments and extractions, paginated
+search/filter results, extraction detail and manual correction. The list limit
+is 100. Search uses prefix matches on normalized supplier and invoice number.
+`review_status` is derived from errors, segment confidence, and selected
+warnings; a missing customer warning alone does not make a row need review.
+
+Duplicate groups contain completed records with the same non-null normalized
+supplier and invoice number. Each record lists at most 20 peers in persisted
+`(created_at, id)` order. Peer symmetry is guaranteed only through 21 records;
+above that size, capped lists can be asymmetric. Every member still receives a
+duplicate error, and records differing in amount, currency, or date still
+receive a mismatch error. Recreating records after re-segmentation can change
+the capped peer lists because their persisted ranks change. Re-segmentation is
+skipped if any manual segment or manual extraction exists. When automatic
+segments are replaced, extraction rows cascade away and orphan duplicate markers
+are repaired after commit, at job start/finalization, and during queue recovery.
+This cleanup is eventually consistent: a stale duplicate issue keeps its peer
+in `needs_review` until repair succeeds. PUT segments remains deferred until an
+extraction migration policy exists.
+
+Extraction accuracy has not been measured against real data. That evaluation is
+deferred to Checkpoint D.
+
 ### Checkpoint A measured extraction (2026-12-21)
 
 A disposable worker image processed synthetic scans containing the ground-truth

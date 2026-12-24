@@ -9,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 
 from app.api.v1.documents import router as documents_router
+from app.api.v1.extractions import router as extractions_router
 from app.api.v1.health import router
 from app.core.config import Settings, postgres_url
 from app.db.session import api_engine
@@ -40,6 +41,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="DocuVerify", lifespan=lifespan)
     app.include_router(router)
     app.include_router(documents_router)
+    app.include_router(extractions_router)
 
     @app.exception_handler(IngestionError)
     async def ingestion_error(request, error):
