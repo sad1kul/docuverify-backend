@@ -343,7 +343,7 @@ increasing ordinals across the segment in page order. Ledger calls use chunks of
 `segment_too_large`.
 
 The Groq chat-completions request uses the configured model (default
-`gpt-oss-120b`), temperature zero, a fixed token bound and a strict JSON schema.
+`openai/gpt-oss-120b`), temperature zero, a fixed token bound and a strict JSON schema.
 The API key is read from `GROQ_API_KEY`; tests use injected fake transports and
 synthetic text. At most eight pages are sent in full. Longer segments up to 40
 pages send their first and last four pages. Each page is limited to its first

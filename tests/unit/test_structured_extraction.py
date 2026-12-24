@@ -22,6 +22,14 @@ def item(value, snippet, page=1, **extra):
     return {"value": value, "evidence_page": page, "snippet": snippet, **extra}
 
 
+def test_settings_default_groq_model_without_environment_file():
+    config = Settings(
+        _env_file=None,
+        database_url=SecretStr("postgresql://example.invalid/db"),
+    )
+    assert config.groq_model == "openai/gpt-oss-120b"
+
+
 def output(**overrides):
     fields = {
         "invoice_number": item("1001", "Invoice No 1001"),

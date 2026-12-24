@@ -75,7 +75,7 @@ class Settings(BaseSettings):
     max_spreadsheet_sheets: int = Field(default=2000, gt=0)
     rq_queue: str = Field(default="docuverify", pattern=r"^[a-zA-Z0-9_-]{1,100}$")
     groq_api_key: SecretStr | None = None
-    groq_model: str = "gpt-oss-120b"
+    groq_model: str = "openai/gpt-oss-120b"
     llm_request_timeout_seconds: int = Field(default=45, gt=0)
     llm_max_retries: int = Field(default=3, ge=0, le=5)
 
