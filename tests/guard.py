@@ -7,6 +7,8 @@ from sqlalchemy.engine import URL
 
 from app.core.config import postgres_url
 
+KNOWN_PRODUCTION_ENDPOINT_IDS = frozenset({"ep-red-mountain-bik7j50p"})
+
 
 def setting(name: str, path: str) -> str:
     value = os.environ[name] if name in os.environ else dotenv_values(path).get(name)
@@ -17,6 +19,13 @@ def setting(name: str, path: str) -> str:
 
 def endpoint(url: URL) -> str:
     return url.host.lower().split(".")[0].removesuffix("-pooler")
+
+
+def assert_not_production_endpoint(target: URL) -> None:
+    if endpoint(target) in {
+        value.lower().removesuffix("-pooler") for value in KNOWN_PRODUCTION_ENDPOINT_IDS
+    }:
+        raise ValueError("Test endpoint matches a known production endpoint")
 
 
 def validate(target: URL, expected: str, runtime: URL, migration: URL) -> None:
@@ -38,6 +47,7 @@ def validate(target: URL, expected: str, runtime: URL, migration: URL) -> None:
 
 def checked_url() -> URL:
     target = postgres_url(SecretStr(setting("TEST_DATABASE_URL", ".env.test")))
+    assert_not_production_endpoint(target)
     validate(
         target,
         setting("TEST_NEON_ENDPOINT_ID", ".env.test"),

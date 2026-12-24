@@ -112,6 +112,7 @@ def test_actual_migration_and_metadata(schema_db):
             "documents",
             "document_pages",
             "processing_jobs",
+            "invoice_segments",
         }
         assert compare_metadata(MigrationContext.configure(conn), Base.metadata) == []
         for table in Base.metadata.sorted_tables:

@@ -3,7 +3,7 @@ from pydantic import SecretStr
 from sqlalchemy.engine import make_url
 
 from app.core.config import postgres_url
-from tests.guard import checked_url, validate
+from tests.guard import assert_not_production_endpoint, checked_url, validate
 
 region = "c-5.ap-southeast-1.aws.neon.tech"
 direct = make_url(f"postgresql://neondb_owner@ep-main.{region}/docuverify")
@@ -57,3 +57,28 @@ def test_missing_connection(monkeypatch):
     monkeypatch.setenv("TEST_DATABASE_URL", "")
     with pytest.raises(ValueError, match="TEST_DATABASE_URL"):
         checked_url()
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "ep-red-mountain-bik7j50p.c-5.ap-southeast-1.aws.neon.tech",
+        "ep-red-mountain-bik7j50p-pooler.c-5.ap-southeast-1.aws.neon.tech",
+        "EP-RED-MOUNTAIN-BIK7J50P.c-5.ap-southeast-1.aws.neon.tech",
+    ],
+)
+def test_known_production_endpoint_is_rejected_without_connection(host):
+    synthetic = target.set(host=host)
+    with pytest.raises(ValueError, match="known production endpoint"):
+        assert_not_production_endpoint(synthetic)
+
+
+def test_different_endpoint_passes_denylist_only():
+    assert_not_production_endpoint(target.set(host=f"ep-unrelated.{region}"))
+
+
+@pytest.mark.parametrize("changes", [{"username": "wrong_role"}, {"database": "wrong_db"}])
+def test_dummy_migration_url_does_not_bypass_identity_checks(changes):
+    dummy = make_url("postgresql://guard-only.invalid/docuverify")
+    with pytest.raises(ValueError, match="Unexpected test identity"):
+        validate(target.set(**changes), "ep-tests", pooled, dummy)

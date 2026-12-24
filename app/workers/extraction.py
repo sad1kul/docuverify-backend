@@ -4,15 +4,16 @@ import logging
 import time
 from uuid import UUID
 
-from sqlalchemy import Engine, create_engine, func, select
+from sqlalchemy import Engine, create_engine, delete, func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 from app.core.config import Settings, postgres_url
-from app.models import DocumentPage
+from app.models import DocumentPage, InvoiceSegment
 from app.services.extraction import extract_page
 from app.services.jobs import dispatch, locked_job, new_token, now
 from app.services.ocr import OcrTimeout, OcrUnavailable
+from app.services.segmentation import TEXT_WINDOW_CHARS, segment_pages, window_text
 from app.services.storage import IngestionError, storage_path
 from app.workers.inspection import Heartbeat, LostAttempt, require_attempt
 
@@ -146,6 +147,48 @@ def _finish_or_continue(engine, config, job_id, token, attempt):
             document.error = None if not failed else "Some pages could not be extracted"
             job.status = "completed"
             job.finished_at = job.heartbeat_at = now()
+            if not failed:
+                try:
+                    with session.begin_nested():
+                        manual = session.scalar(
+                            select(InvoiceSegment.id)
+                            .where(
+                                InvoiceSegment.document_id == document.id,
+                                InvoiceSegment.source == "manual",
+                            )
+                            .limit(1)
+                        )
+                        if manual:
+                            logger.info("Segmentation skipped because manual segments exist")
+                        else:
+                            rows = session.execute(
+                                select(
+                                    DocumentPage.page_number,
+                                    func.length(DocumentPage.text),
+                                    func.left(DocumentPage.text, TEXT_WINDOW_CHARS),
+                                    func.right(DocumentPage.text, TEXT_WINDOW_CHARS),
+                                )
+                                .where(DocumentPage.document_id == document.id)
+                                .order_by(DocumentPage.page_number)
+                            ).all()
+                            pages = [
+                                {
+                                    "page_number": n,
+                                    "text": window_text(length or 0, head or "", tail or ""),
+                                }
+                                for n, length, head, tail in rows
+                            ]
+                            drafts = segment_pages(pages, document.file_type)
+                            session.execute(
+                                delete(InvoiceSegment).where(
+                                    InvoiceSegment.document_id == document.id,
+                                    InvoiceSegment.source == "automatic",
+                                )
+                            )
+                            for draft in drafts:
+                                session.add(InvoiceSegment(document_id=document.id, **draft))
+                except Exception as error:
+                    logger.warning("Segmentation failed (error_type=%s)", type(error).__name__)
             next_token = None
     if next_token:
         dispatch(engine, config, job_id, next_token)

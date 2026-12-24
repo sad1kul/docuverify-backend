@@ -260,6 +260,67 @@ Migration status is verified by the developer. This work did not access
 production. Migration round-trip tests use only the guarded testing endpoint
 and private UUID-named schemas; they remove those schemas afterward.
 
+## Checkpoint B invoice segmentation
+
+Revision 0004 stores page-range segments. Input pages must be a list numbered
+1..N in ascending order without gaps or duplicates; `None` text becomes empty.
+The rules receive a bounded 4,000-character window per page (head and tail).
+Header detection checks the first 1,500 characters, first 20 non-empty lines,
+and lines no longer than 60 characters. Invoice-number labels and page markers
+are searched across the whole window.
+
+Number labels supported are `Invoice No`, `Invoice No.`, `Invoice Number`,
+`Invoice #`, `Inv No`, `Inv. #`, and `Tax Invoice No`, case-insensitively.
+The label and value must be on the same line. Values are trimmed of surrounding
+whitespace and punctuation and uppercased; internal `/`, `-`, `.`, and `_` stay
+intact (`inv/2026-001.` becomes `INV/2026-001`). Number labels ending in a
+letter or dot require a non-letter/non-digit boundary; hash labels accept
+attached numbers such as `Invoice #1001` and `Inv. #1001`. A bare `Invoice #`
+is not a title header. The header is a title-like line
+containing only optional `proforma`, `commercial`, or `tax` followed by
+`invoice`, with surrounding punctuation allowed.
+
+Page 1 applies these rules in order: two or more numbers with a header means
+review at medium confidence; header plus one number confirms at high confidence;
+header without a number needs review at medium confidence. If page 1 has no
+header and no page has a header, the document needs review at low confidence; if
+page 1 has multiple numbers, its reason is `multiple_numbers_on_page` instead.
+When page 1 has multiple numbers but a later header exists, the preamble reason
+order is `multiple_numbers_on_page`, `content_before_first_header`; confidence
+is low and the hint is null. Preamble before a later first header stays attached
+to page 1 and always has low
+confidence because page 1 has no header evidence. A single number on the first
+header page is stored as the hint; multiple numbers on page 1 or on that first
+header page leave the hint null. For multiple numbers on the first header page,
+the reason is also `multiple_numbers_on_page`, confidence is low, and the
+internal comparison number stays unset. The first header page is not a boundary.
+Later pages apply precedence: multiple numbers attach
+with review; new header and number starts confirmed; changed number alone starts
+review; header without number continues only with a page marker above page 1,
+otherwise starts review; same number continues; otherwise content continues.
+Blank pages attach without downgrading status. Two invoices beginning on one
+page cannot be split.
+
+Confidence is the rule-strength set `high`, `medium`, `low`, not a probability.
+Reason codes distinguish boundary/ambiguity (`header_and_number_found`,
+`header_and_new_number`, `header_without_number`,
+`boundary_header_without_number`, `number_changed_without_header`,
+`no_invoice_header_found`, `content_before_first_header`,
+`multiple_numbers_on_page`, `no_boundary_detection_for_spreadsheet`) from
+informational continuations (`page_marker_continuation`,
+`repeated_header_same_number`, `blank_page_attached`). CSV/XLS/XLSX get one
+low-confidence review segment. `source` is `automatic` or `manual`; if a manual
+segment exists, extraction preserves it and skips automatic rewrite. Boundary
+accuracy has not been measured against real data. Blank pages in preamble and
+no-header fallback ranges receive `blank_page_attached` without changing status
+or confidence. Apply 0004 to production before deploying this code.
+
+The integration guard rejects `ep-red-mountain-bik7j50p` as a known production
+endpoint before creating a test schema. It still checks the pinned testing
+endpoint and compares it with the runtime URL and any existing
+`DATABASE_URL_DIRECT` value. If that variable is absent, the test harness sets a
+dummy URL and does not load `.env.migrate`; it never overwrites an existing value.
+
 ### Checkpoint A measured extraction (2026-12-21)
 
 A disposable worker image processed synthetic scans containing the ground-truth

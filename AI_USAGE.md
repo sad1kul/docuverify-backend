@@ -1,5 +1,10 @@
 # AI assistance
 
+Checkpoint B invoice segmentation is deterministic rule-based processing. It
+does not call an LLM, extract fields, or validate invoice values. Boundary
+accuracy has not been measured against real data; same-page invoice starts
+cannot be separated.
+
 Phase 1 used ChatGPT (Codex) for architecture review, implementation, tests
 and documentation. No customer documents or model inference were involved.
 
