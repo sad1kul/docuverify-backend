@@ -293,14 +293,19 @@ def run_document_lock_order(monkeypatch, first_action, second_action):
         target=lambda: (second_started.set(), run(second_action)), name="second-lock-waiter"
     )
     first.start()
-    assert held.wait(30)
-    second.start()
-    assert second_started.wait(30)
-    second.join(0.1)
-    assert second.is_alive(), "second operation did not wait on the held document lock"
-    release.set()
-    first.join(30)
-    second.join(30)
+    second_started_flag = False
+    try:
+        assert held.wait(30)
+        second.start()
+        second_started_flag = True
+        assert second_started.wait(30)
+        second.join(0.1)
+        assert second.is_alive(), "second operation did not wait on the held document lock"
+    finally:
+        release.set()
+        first.join(30)
+        if second_started_flag:
+            second.join(30)
     assert not first.is_alive() and not second.is_alive()
     assert not errors, errors
 
