@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 from pydantic import Field, SecretStr, model_validator
@@ -8,6 +9,32 @@ from sqlalchemy.exc import ArgumentError
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="forbid", hide_input_in_errors=True)
+
+    def __init__(self, **values):
+        if "_env_file" not in values:
+            selected_file = os.environ.get("DOCUVERIFY_ENV_FILE")
+            if selected_file is not None:
+                if not Path(selected_file).is_file():
+                    raise FileNotFoundError(f"DOCUVERIFY_ENV_FILE does not exist: {selected_file}")
+                values["_env_file"] = selected_file
+        super().__init__(**values)
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls,
+        init_settings,
+        env_settings,
+        dotenv_settings,
+        file_secret_settings,
+    ):
+        def runtime_dotenv_settings():
+            values = dotenv_settings()
+            values.pop("dev_database_url_owner", None)
+            return values
+
+        return init_settings, env_settings, runtime_dotenv_settings, file_secret_settings
+
     database_url: SecretStr
     redis_url: SecretStr = SecretStr("redis://127.0.0.1:6379/0")
     storage_root: Path = Path("var/documents")

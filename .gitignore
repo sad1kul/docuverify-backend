@@ -17,3 +17,6 @@ htmlcov/
 *.key
 dump.rdb
 var/documents/
+.env.dev
+var/dev-documents/
+var/smoke/

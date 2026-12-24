@@ -1,0 +1,19 @@
+name: docuverify-dev
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.0-pg16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: docuverify-postgres-dev-only
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - docuverify_dev_postgres_data:/var/lib/postgresql/data
+      - ./scripts/dev-postgres-init.sql:/docker-entrypoint-initdb.d/01-dev-roles.sql:ro
+  redis:
+    image: redis:7.4.2-alpine
+    ports:
+      - "127.0.0.1:56379:6379"
+volumes:
+  docuverify_dev_postgres_data:
