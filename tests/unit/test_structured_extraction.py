@@ -116,7 +116,7 @@ def test_additional_fields_preserve_multiple_values_without_inventing_conflict()
     assert [item["status"] for item in values] == ["found", "found"]
 
 
-def test_additional_field_uncertain_and_explicit_contradiction_states():
+def test_additional_field_uncertain_and_all_explicit_conflicting_values_are_preserved():
     result, issues, _review, _key = validate_response(
         output(
             additional_fields=[
@@ -134,8 +134,11 @@ def test_additional_field_uncertain_and_explicit_contradiction_states():
         False,
     )
     assert result["additional_fields"]["account_number"]["values"][0]["status"] == "uncertain"
-    due = result["additional_fields"]["due_date"]["values"][0]
-    assert due["status"] == "conflicting" and due["value"] == "2026-07-10"
+    due_values = result["additional_fields"]["due_date"]["values"]
+    assert [(value["value"], value["status"]) for value in due_values] == [
+        ("2026-07-10", "conflicting"),
+        ("2026-07-12", "conflicting"),
+    ]
     assert any(issue.field == "additional_fields[0]" for issue in issues)
 
 
@@ -149,6 +152,18 @@ def test_additional_found_null_is_normalized_to_uncertain():
     )
     value = result["additional_fields"]["account_number"]["values"][0]
     assert value["status"] == "uncertain" and value["value"] is None
+    assert any(issue.field == "additional_fields[0]" for issue in issues)
+
+
+def test_failed_additional_field_grounding_keeps_item_uncertain_with_null_value():
+    result, issues, _review, _key = validate_response(
+        output(additional_fields=[additional("PO Number", "PO-45", "PO Number: PO-45")]),
+        [{"page_number": 1, "text": "PO Number: PO-46"}],
+        False,
+    )
+    values = result["additional_fields"]["purchase_order_number"]["values"]
+    assert len(values) == 1
+    assert values[0]["value"] is None and values[0]["status"] == "uncertain"
     assert any(issue.field == "additional_fields[0]" for issue in issues)
 
 

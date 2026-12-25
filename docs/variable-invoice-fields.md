@@ -52,8 +52,9 @@ Each value has `value` (string, finite number or null), `page` (positive integer
 or null), `evidence` (string or null), `confidence` (0 through 1 or null), and
 `status` (`found`, `uncertain` or `conflicting`). `found` requires a value.
 Uncertain values may be null or retained with a review flag. Contradictory
-statements beside the same label are marked `conflicting`; distinct values by
-themselves are preserved as repeated values and are not considered a conflict.
+statements beside the same label are stored as separate `conflicting` entries;
+distinct values by themselves are preserved as repeated values and are not
+considered a conflict.
 Exact duplicate value/page pairs are collapsed.
 
 Omitted model fields are not stored as absent. Standard fields continue to use

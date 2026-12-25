@@ -150,12 +150,77 @@ def apply_chain(connection, revisions) -> str:
     return stored
 
 
+def verify_database(connection) -> None:
+    tables = sorted(inspect(connection).get_table_names(schema="public"))
+    stored = connection.scalar(text("SELECT version_num FROM public.alembic_version"))
+    permissions = connection.execute(
+        text(
+            "SELECT "
+            "has_table_privilege('docuverify_app', 'public.invoice_extractions', 'SELECT'), "
+            "has_table_privilege('docuverify_app', 'public.invoice_extractions', 'UPDATE'), "
+            "has_table_privilege('docuverify_app', "
+            "'public.invoice_additional_field_labels', 'SELECT'), "
+            "has_table_privilege('docuverify_app', "
+            "'public.invoice_additional_field_labels', 'INSERT'), "
+            "has_schema_privilege('docuverify_app', 'public', 'CREATE'), "
+            "has_database_privilege('docuverify_app', current_database(), 'CREATE'), "
+            "(SELECT rolsuper FROM pg_roles WHERE rolname='docuverify_app'), "
+            "pg_has_role('docuverify_app', 'neondb_owner', 'USAGE'), "
+            "EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+            "JOIN pg_roles owner_role ON owner_role.oid=c.relowner "
+            "WHERE n.nspname='public' AND c.relname IN "
+            "('invoice_extractions','invoice_additional_field_labels') "
+            "AND pg_has_role('docuverify_app', owner_role.oid, 'USAGE')), "
+            "EXISTS (SELECT 1 FROM pg_namespace n JOIN pg_roles owner_role "
+            "ON owner_role.oid=n.nspowner WHERE n.nspname='public' "
+            "AND pg_has_role('docuverify_app', owner_role.oid, 'USAGE')), "
+            "EXISTS (SELECT 1 FROM pg_database d JOIN pg_roles owner_role "
+            "ON owner_role.oid=d.datdba WHERE d.datname=current_database() "
+            "AND pg_has_role('docuverify_app', owner_role.oid, 'USAGE'))"
+        )
+    ).one()
+    extraction_select, extraction_update, labels_select, labels_insert = permissions[:4]
+    (
+        schema_create,
+        database_create,
+        is_superuser,
+        owner_role,
+        table_owner,
+        schema_owner,
+        database_owner,
+    ) = permissions[4:]
+    if not all((extraction_select, extraction_update, labels_select, labels_insert)):
+        raise RuntimeError("docuverify_app is missing required extraction-table permissions")
+    if any(
+        (
+            schema_create,
+            database_create,
+            is_superuser,
+            owner_role,
+            table_owner,
+            schema_owner,
+            database_owner,
+        )
+    ):
+        raise RuntimeError("docuverify_app has DDL-capable ownership or create privileges")
+    print("Application tables: " + ", ".join(t for t in tables if t != "alembic_version"))
+    print(f"alembic_version: {stored}")
+    print("docuverify_app: extraction SELECT/UPDATE and label-table SELECT/INSERT verified")
+    print("docuverify_app: no schema/database CREATE, superuser, or object-owner privileges")
+
+
 def main() -> int:
+    verify_only = sys.argv[1:] == ["--verify"]
+    if sys.argv[1:] and not verify_only:
+        raise SystemExit("usage: scripts/dev_local_db.py [--verify]")
     url = validate_url(read_owner_url())
     revisions = load_chain()
     engine = create_engine(url.set(drivername="postgresql+psycopg"), pool_pre_ping=True)
     try:
         with engine.connect() as connection:
+            if verify_only:
+                verify_database(connection)
+                return 0
             try:
                 stored = apply_chain(connection, revisions)
             except RuntimeError as error:

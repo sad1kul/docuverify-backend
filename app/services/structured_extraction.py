@@ -329,20 +329,20 @@ def _structural(response: object) -> dict:
     return response
 
 
-def _has_explicit_conflict(label: str, value: object, evidence: str | None) -> bool:
-    """Flag directly contradictory values stated beside the same label."""
-    if not evidence or value is None:
-        return False
-    candidates: list[str] = []
+def _explicit_labeled_values(label: str, evidence: str | None) -> list[str]:
+    """Return distinct values written directly beside repeated instances of a label."""
+    if not evidence:
+        return []
     label_pattern = re.compile(rf"(?:^|[\n;|])\s*{re.escape(label)}\s*[:#-]\s*([^\n;|]+)", re.I)
+    candidates: list[str] = []
+    seen: set[str] = set()
     for match in label_pattern.finditer(evidence):
-        candidate = normalize(match.group(1).strip())
-        if candidate:
+        candidate = match.group(1).strip()
+        normalized = normalize(candidate)
+        if normalized and normalized not in seen:
+            seen.add(normalized)
             candidates.append(candidate)
-    distinct = set(candidates)
-    return len(distinct) > 1 or bool(
-        candidates and not any(normalize(str(value)) in candidate for candidate in candidates)
-    )
+    return candidates
 
 
 def _transport(config: Settings, payload: dict) -> dict:
@@ -624,46 +624,74 @@ def validate_response(
                 raise AdditionalFieldError(f"{path}.evidence exceeds 500 characters")
             if confidence is not None and (not 0 <= confidence <= 1):
                 raise AdditionalFieldError(f"{path}.confidence must be between 0 and 1 or null")
-            grounded = (
-                value is not None
-                and page in page_text
+            evidence_grounded = (
+                page in page_text
                 and evidence is not None
                 and normalize(evidence) in normalize(page_text[page])
                 and normalize(original_label) in normalize(evidence)
-                and normalize(str(value)) in normalize(evidence)
             )
-            if status == "found" and (value is None or not grounded):
+            labeled_values = (
+                _explicit_labeled_values(original_label, evidence) if evidence_grounded else []
+            )
+            value_grounded = (
+                evidence_grounded
+                and value is not None
+                and (
+                    any(
+                        normalize(str(value)) in normalize(candidate)
+                        for candidate in labeled_values
+                    )
+                    if labeled_values
+                    else normalize(str(value)) in normalize(evidence or "")
+                )
+            )
+            has_conflict = evidence_grounded and len(labeled_values) > 1
+            if has_conflict:
+                status = "conflicting"
+            elif status == "found" and (value is None or not value_grounded):
                 value = None
                 status = "uncertain"
                 issues.append(Issue("value_not_found_in_text", "warning", path, {}))
-            elif status == "uncertain" and value is not None and not grounded:
+            elif status == "uncertain" and value is not None and not value_grounded:
                 value = None
             if status == "uncertain" and not any(issue.field == path for issue in issues):
                 issues.append(Issue("value_not_found_in_text", "warning", path, {}))
-            if status == "found" and _has_explicit_conflict(original_label, value, evidence):
-                status = "conflicting"
             entry = additional.setdefault(
                 key,
                 {"label": canonical_label, "original_labels": [], "values": []},
             )
             if original_label not in entry["original_labels"]:
                 entry["original_labels"].append(original_label)
-            stored = {
-                "value": value,
-                "page": page,
-                "evidence": evidence,
-                "confidence": confidence,
-                "status": status,
-            }
-            if not any(
-                existing["value"] == value and existing["page"] == page
-                for existing in entry["values"]
-            ):
+            stored_values = []
+            if has_conflict:
+                for candidate in labeled_values:
+                    candidate_value = (
+                        value
+                        if value is not None and normalize(str(value)) == normalize(candidate)
+                        else candidate
+                    )
+                    stored_values.append(candidate_value)
+            else:
+                stored_values.append(value)
+            for stored_value in stored_values:
+                if any(
+                    existing["value"] == stored_value and existing["page"] == page
+                    for existing in entry["values"]
+                ):
+                    continue
                 if len(entry["values"]) >= MAX_VALUES_PER_KEY:
                     raise AdditionalFieldError(
                         f"{path} exceeds {MAX_VALUES_PER_KEY} values for {key}"
                     )
-                entry["values"].append(stored)
+                entry["values"].append(
+                    {
+                        "value": stored_value,
+                        "page": page,
+                        "evidence": evidence,
+                        "confidence": confidence,
+                        "status": status,
+                    }
+                )
             if len(additional) > MAX_ADDITIONAL_KEYS:
                 raise AdditionalFieldError(f"additional_fields exceeds {MAX_ADDITIONAL_KEYS} keys")
         except AdditionalFieldError as error:
