@@ -158,13 +158,57 @@ def test_additional_found_null_is_normalized_to_uncertain():
 def test_failed_additional_field_grounding_keeps_item_uncertain_with_null_value():
     result, issues, _review, _key = validate_response(
         output(additional_fields=[additional("PO Number", "PO-45", "PO Number: PO-45")]),
-        [{"page_number": 1, "text": "PO Number: PO-46"}],
+        [
+            {
+                "page_number": 1,
+                "text": (
+                    "Invoice No 1001\nDate 5 Mar 2026\nSupplier Acme Ltd\nSubtotal 100.00\n"
+                    "Tax 15.00\nTotal 115.00\nCurrency USD\nPO Number: PO-46"
+                ),
+            }
+        ],
         False,
     )
     values = result["additional_fields"]["purchase_order_number"]["values"]
     assert len(values) == 1
     assert values[0]["value"] is None and values[0]["status"] == "uncertain"
-    assert any(issue.field == "additional_fields[0]" for issue in issues)
+    grounding = next(issue for issue in issues if issue.code == "value_not_found_in_text")
+    assert grounding.severity == "warning"
+    assert grounding.field == "additional_fields[0]"
+    assert grounding.detail == {"additional_field_key": "purchase_order_number"}
+    assert grounding.detail["additional_field_key"] in result["additional_fields"]
+    other = next(issue for issue in issues if issue.code == "missing_customer_name")
+    assert (other.severity, other.field, other.detail) == ("warning", "customer_name", {})
+
+
+def test_additional_grounding_issue_key_matches_merged_stored_key():
+    result, issues, _review, _key = validate_response(
+        output(
+            additional_fields=[
+                additional("PO Number", "PO-45", "PO Number: PO-45"),
+                additional("Purchase Order", "PO-46", "Purchase Order: PO-46"),
+            ]
+        ),
+        [
+            {
+                "page_number": 1,
+                "text": (
+                    "Invoice No 1001\nDate 5 Mar 2026\nSupplier Acme Ltd\nSubtotal 100.00\n"
+                    "Tax 15.00\nTotal 115.00\nCurrency USD\nPurchase Order: PO-46"
+                ),
+            }
+        ],
+        False,
+    )
+    stored = result["additional_fields"]
+    grounding = next(issue for issue in issues if issue.code == "value_not_found_in_text")
+    assert grounding.field == "additional_fields[0]"
+    assert grounding.detail == {"additional_field_key": "purchase_order_number"}
+    assert grounding.detail["additional_field_key"] in stored
+    assert [value["value"] for value in stored["purchase_order_number"]["values"]] == [
+        None,
+        "PO-46",
+    ]
 
 
 def test_additional_fields_unknown_slug_fallback_and_numeric_value():

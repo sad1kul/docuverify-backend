@@ -651,11 +651,25 @@ def validate_response(
             elif status == "found" and (value is None or not value_grounded):
                 value = None
                 status = "uncertain"
-                issues.append(Issue("value_not_found_in_text", "warning", path, {}))
+                issues.append(
+                    Issue(
+                        "value_not_found_in_text",
+                        "warning",
+                        path,
+                        {"additional_field_key": key},
+                    )
+                )
             elif status == "uncertain" and value is not None and not value_grounded:
                 value = None
             if status == "uncertain" and not any(issue.field == path for issue in issues):
-                issues.append(Issue("value_not_found_in_text", "warning", path, {}))
+                issues.append(
+                    Issue(
+                        "value_not_found_in_text",
+                        "warning",
+                        path,
+                        {"additional_field_key": key},
+                    )
+                )
             entry = additional.setdefault(
                 key,
                 {"label": canonical_label, "original_labels": [], "values": []},
