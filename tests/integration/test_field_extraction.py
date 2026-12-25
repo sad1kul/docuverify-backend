@@ -84,7 +84,98 @@ def fake_output():
         "total": value("115.00", "Total 115.00"),
         "currency": value("USD", "Currency USD"),
         "line_items": [],
+        "additional_fields": [],
     }
+
+
+def test_unknown_additional_field_label_is_stable_across_invoice_records(runtime):
+    engine, _config, _client = runtime
+    extraction_ids = []
+    for index, label in enumerate(("Department ID", "Department-ID")):
+        _document_id, segment_id = make_document(engine, f"{label}: D-{index}")
+        with engine.begin() as conn:
+            extraction_id = conn.scalar(
+                insert(InvoiceExtraction)
+                .values(segment_id=segment_id, record_index=0)
+                .returning(InvoiceExtraction.id)
+            )
+        key = "department_id"
+        fields = {
+            "invoice_number": f"{index + 1}",
+            "supplier_name": "Example Ltd",
+            "invoice_date": None,
+            "total": None,
+            "currency": None,
+            "additional_fields": {
+                key: {
+                    "label": label,
+                    "original_labels": [label],
+                    "values": [
+                        {
+                            "value": f"D-{index}",
+                            "page": 1,
+                            "evidence": f"{label}: D-{index}",
+                            "confidence": 0.8,
+                            "status": "found",
+                        }
+                    ],
+                }
+            },
+        }
+        with Session(engine) as session, session.begin():
+            assert persist_completed_llm_row(session, extraction_id, fields, [], "fake", "test-v1")
+        extraction_ids.append(extraction_id)
+    with engine.connect() as conn:
+        rows = conn.execute(
+            select(InvoiceExtraction.additional_fields)
+            .where(InvoiceExtraction.id.in_(extraction_ids))
+            .order_by(InvoiceExtraction.created_at, InvoiceExtraction.id)
+        ).all()
+    assert all(row.additional_fields["department_id"]["label"] == "Department ID" for row in rows)
+    assert [row.additional_fields["department_id"]["original_labels"][0] for row in rows] == [
+        "Department ID",
+        "Department-ID",
+    ]
+
+
+def test_conflicting_additional_field_requires_review(runtime):
+    engine, _config, _client = runtime
+    _document_id, segment_id = make_document(engine, "Due date: 2026-07-10; Due date: 2026-07-12")
+    with engine.begin() as conn:
+        extraction_id = conn.scalar(
+            insert(InvoiceExtraction)
+            .values(segment_id=segment_id, record_index=0)
+            .returning(InvoiceExtraction.id)
+        )
+    fields = {
+        "invoice_number": "8001",
+        "supplier_name": "Example Ltd",
+        "additional_fields": {
+            "due_date": {
+                "label": "Due date",
+                "original_labels": ["Due date"],
+                "values": [
+                    {
+                        "value": "2026-07-10",
+                        "page": 1,
+                        "evidence": "Due date: 2026-07-10; Due date: 2026-07-12",
+                        "confidence": 0.6,
+                        "status": "conflicting",
+                    }
+                ],
+            }
+        },
+    }
+    with Session(engine) as session, session.begin():
+        assert persist_completed_llm_row(session, extraction_id, fields, [], "fake", "test-v1")
+    with engine.connect() as conn:
+        row = conn.execute(
+            select(InvoiceExtraction.review_status, InvoiceExtraction.additional_fields).where(
+                InvoiceExtraction.id == extraction_id
+            )
+        ).one()
+    assert row.review_status == "needs_review"
+    assert row.additional_fields["due_date"]["values"][0]["status"] == "conflicting"
 
 
 def create_duplicate_group(
@@ -792,6 +883,7 @@ def test_ledger_rows_use_chunk_ordinals_and_stable_record_indexes(runtime, monke
                 "total": cell(total, row_text),
                 "currency": cell(currency, row_text),
                 "line_items": [],
+                "additional_fields": [],
             }
         return rows
 

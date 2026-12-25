@@ -121,6 +121,7 @@ def test_actual_migration_and_metadata(schema_db):
             "processing_jobs",
             "invoice_segments",
             "invoice_extractions",
+            "invoice_additional_field_labels",
             "validation_issues",
         }
         assert compare_metadata(MigrationContext.configure(conn), Base.metadata) == []

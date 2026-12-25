@@ -12,6 +12,7 @@ from sqlalchemy import (
     Index,
     Integer,
     Numeric,
+    String,
     Text,
     UniqueConstraint,
     func,
@@ -216,6 +217,7 @@ class InvoiceExtraction(Timestamps, Base):
     error_code: Mapped[str | None] = mapped_column(Text)
     source: Mapped[str] = mapped_column(Text, server_default="llm")
     fields: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    additional_fields: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
     original_fields: Mapped[dict | None] = mapped_column(JSONB)
     model: Mapped[str | None] = mapped_column(Text)
     prompt_version: Mapped[str | None] = mapped_column(Text)
@@ -225,6 +227,17 @@ class InvoiceExtraction(Timestamps, Base):
     invoice_date: Mapped[object | None] = mapped_column(Date)
     currency: Mapped[str | None] = mapped_column(Text)
     total_amount: Mapped[object | None] = mapped_column(Numeric(18, 4))
+
+
+class AdditionalFieldLabel(Base):
+    __tablename__ = "invoice_additional_field_labels"
+    __table_args__ = (
+        CheckConstraint(
+            "key ~ '^[a-z][a-z0-9_]{0,63}$'", name="ck_invoice_additional_field_labels_key"
+        ),
+    )
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    label: Mapped[str] = mapped_column(String(100))
 
 
 class ValidationIssue(Base):

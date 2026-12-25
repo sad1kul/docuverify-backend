@@ -21,6 +21,7 @@ from app.schemas.extractions import (
     RetryJobResponse,
     SegmentResponse,
 )
+from app.services.additional_fields import AdditionalFieldError, apply_additional_fields_patch
 from app.services.field_jobs import retry_field_extraction
 from app.services.storage import IngestionError
 from app.services.structured_extraction import normalize_invoice_number, normalize_supplier
@@ -209,7 +210,8 @@ def get_extraction(extraction_id: UUID, request: Request):
 @router.patch("/extractions/{extraction_id}", response_model=ExtractionDetail)
 def patch_extraction(extraction_id: UUID, body: PatchBody, request: Request):
     patch: dict[str, Any] = body.model_dump(exclude_unset=True)
-    if not patch:
+    additional_patch = patch.pop("additional_fields", None)
+    if not patch and additional_patch is None:
         raise IngestionError("empty_patch", 422)
     writable = {
         "invoice_number",
@@ -260,7 +262,15 @@ def patch_extraction(extraction_id: UUID, body: PatchBody, request: Request):
                     raise IngestionError("invalid_patch", 422)
     with Session(request.app.state.document_engine) as session, session.begin():
         extraction = _extraction(session, extraction_id, lock=True)
-        apply_manual_patch(session, extraction, patch)
+        additional_fields = None
+        if additional_patch is not None:
+            try:
+                additional_fields = apply_additional_fields_patch(
+                    extraction.additional_fields, additional_patch
+                )
+            except AdditionalFieldError as error:
+                raise IngestionError(str(error), 422) from None
+        apply_manual_patch(session, extraction, patch, additional_fields)
     with Session(request.app.state.document_engine) as session:
         return _detail(session, _extraction(session, extraction_id))
 

@@ -40,7 +40,18 @@ def make_api_document(engine, text="Invoice No 1001"):
     return document_id, segment_id
 
 
-def add_result(engine, segment_id, *, number, supplier, invoice_date, currency, total, review):
+def add_result(
+    engine,
+    segment_id,
+    *,
+    number,
+    supplier,
+    invoice_date,
+    currency,
+    total,
+    review,
+    additional_fields=None,
+):
     with engine.begin() as conn:
         return conn.scalar(
             insert(InvoiceExtraction)
@@ -61,6 +72,7 @@ def add_result(engine, segment_id, *, number, supplier, invoice_date, currency, 
                     "currency": currency,
                     "line_items": [],
                 },
+                additional_fields=additional_fields or {},
                 invoice_number_norm=number,
                 supplier_name_norm=supplier.lower(),
                 invoice_date=invoice_date,
@@ -284,3 +296,141 @@ def test_manual_patch_rescues_failed_record_and_clears_error_code(runtime):
     assert response.json()["source"] == "manual"
     assert response.json()["status"] == "completed"
     assert response.json()["error_code"] is None
+
+
+def test_additional_fields_insert_read_patch_replace_clear_and_validation(runtime):
+    engine, _config, client = runtime
+    _document_id, segment_id = make_api_document(engine)
+    stored = {
+        "purchase_order_number": {
+            "label": "Purchase order number",
+            "original_labels": ["PO Number"],
+            "values": [
+                {
+                    "value": "PO-45",
+                    "page": 1,
+                    "evidence": "PO Number: PO-45",
+                    "confidence": 0.9,
+                    "status": "found",
+                }
+            ],
+        },
+        "payment_reference": {
+            "label": "Payment reference",
+            "original_labels": ["Payment reference"],
+            "values": [
+                {
+                    "value": "REF-A",
+                    "page": 1,
+                    "evidence": "Payment reference: REF-A",
+                    "confidence": 0.9,
+                    "status": "found",
+                },
+                {
+                    "value": "REF-B",
+                    "page": 2,
+                    "evidence": "Payment reference: REF-B",
+                    "confidence": 0.8,
+                    "status": "found",
+                },
+            ],
+        },
+        "due_date": {
+            "label": "Due date",
+            "original_labels": ["Due date"],
+            "values": [
+                {
+                    "value": "2026-07-10",
+                    "page": 1,
+                    "evidence": "Due date: 2026-07-10 / Due date: 2026-07-12",
+                    "confidence": 0.6,
+                    "status": "conflicting",
+                }
+            ],
+        },
+        "account_number": {
+            "label": "Account number",
+            "original_labels": ["Account number"],
+            "values": [
+                {
+                    "value": None,
+                    "page": None,
+                    "evidence": None,
+                    "confidence": None,
+                    "status": "uncertain",
+                }
+            ],
+        },
+    }
+    extraction_id = add_result(
+        engine,
+        segment_id,
+        number="7001",
+        supplier="North Shop",
+        invoice_date=date(2026, 7, 1),
+        currency="USD",
+        total="30.00",
+        review="valid",
+        additional_fields=stored,
+    )
+    response = client.get(f"/api/v1/extractions/{extraction_id}")
+    assert response.status_code == 200
+    assert response.json()["additional_fields"] == stored
+    assert client.get("/api/v1/extractions", params={"q": "PO-45"}).json()["items"] == []
+
+    updated = client.patch(
+        f"/api/v1/extractions/{extraction_id}",
+        json={"additional_fields": [{"key": "purchase_order_number", "value": "PO-46"}]},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["additional_fields"]["purchase_order_number"]["values"] == [
+        {"value": "PO-46", "page": None, "evidence": None, "confidence": None, "status": "found"}
+    ]
+    assert len(updated.json()["additional_fields"]["payment_reference"]["values"]) == 2
+
+    cleared = client.patch(
+        f"/api/v1/extractions/{extraction_id}",
+        json={"additional_fields": [{"key": "purchase_order_number", "value": None}]},
+    )
+    assert cleared.status_code == 200
+    assert "purchase_order_number" not in cleared.json()["additional_fields"]
+    assert "payment_reference" in cleared.json()["additional_fields"]
+
+    duplicate = client.patch(
+        f"/api/v1/extractions/{extraction_id}",
+        json={
+            "additional_fields": [
+                {"key": "account_number", "value": "A-1"},
+                {"key": "account_number", "value": "A-2"},
+            ]
+        },
+    )
+    assert duplicate.status_code == 422
+    assert "duplicates another normalized key" in duplicate.json()["error"]
+
+    unsupported = client.patch(
+        f"/api/v1/extractions/{extraction_id}",
+        json={"additional_fields": [{"key": "account_number", "value": ["A-1"]}]},
+    )
+    assert unsupported.status_code == 422
+    assert "finite number" in unsupported.json()["error"]
+
+    oversized = client.patch(
+        f"/api/v1/extractions/{extraction_id}",
+        json={"additional_fields": [{"key": "account_number", "value": "x" * 501}]},
+    )
+    assert oversized.status_code == 422
+    assert "500 characters" in oversized.json()["error"]
+
+    _legacy_document, legacy_segment = make_api_document(engine, "Invoice No 7002")
+    legacy_id = add_result(
+        engine,
+        legacy_segment,
+        number="7002",
+        supplier="Legacy Ltd",
+        invoice_date=date(2026, 7, 2),
+        currency="USD",
+        total="10.00",
+        review="valid",
+    )
+    assert client.get(f"/api/v1/extractions/{legacy_id}").json()["additional_fields"] == {}

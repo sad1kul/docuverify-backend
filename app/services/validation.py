@@ -7,7 +7,8 @@ from sqlalchemy import delete, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from app.models import InvoiceExtraction, InvoiceSegment, ValidationIssue
+from app.models import AdditionalFieldLabel, InvoiceExtraction, InvoiceSegment, ValidationIssue
+from app.services.additional_fields import validate_stored_additional_fields
 from app.services.structured_extraction import (
     ISO_CURRENCIES,
     MAX_DUPLICATE_PEERS,
@@ -37,6 +38,7 @@ def recompute_review_status(session: Session, extraction_id) -> str | None:
         select(
             InvoiceExtraction.status,
             InvoiceExtraction.source,
+            InvoiceExtraction.additional_fields,
             InvoiceSegment.status,
         )
         .join(InvoiceSegment, InvoiceExtraction.segment_id == InvoiceSegment.id)
@@ -44,7 +46,12 @@ def recompute_review_status(session: Session, extraction_id) -> str | None:
     ).one_or_none()
     if row is None:
         return None
-    status, source, segment_status = row
+    status, source, additional_fields, segment_status = row
+    additional_needs_review = any(
+        item.get("status") in {"uncertain", "conflicting"}
+        for entry in (additional_fields or {}).values()
+        for item in entry.get("values", [])
+    )
     issues = list(
         session.execute(
             select(ValidationIssue.code, ValidationIssue.severity).where(
@@ -55,13 +62,18 @@ def recompute_review_status(session: Session, extraction_id) -> str | None:
     error = any(severity == "error" for _, severity in issues)
     warnings = {code for code, severity in issues if severity == "warning"}
     if source == "manual":
-        review = "needs_review" if error or segment_status == "needs_review" else "valid"
+        review = (
+            "needs_review"
+            if error or segment_status == "needs_review" or additional_needs_review
+            else "valid"
+        )
     else:
         review = (
             "needs_review"
             if status != "completed"
             or error
             or segment_status == "needs_review"
+            or additional_needs_review
             or warnings.intersection(
                 {"segment_partially_sent", "value_not_found_in_text", "ambiguous_date"}
             )
@@ -161,6 +173,19 @@ def _replace_issues(session: Session, extraction_id, issues: list[Issue]) -> Non
         )
 
 
+def _register_additional_field_labels(session: Session, fields: dict) -> dict:
+    for key, entry in fields.items():
+        session.execute(
+            insert(AdditionalFieldLabel)
+            .values(key=key, label=entry["label"])
+            .on_conflict_do_nothing(index_elements=["key"])
+        )
+        entry["label"] = session.scalar(
+            select(AdditionalFieldLabel.label).where(AdditionalFieldLabel.key == key)
+        )
+    return fields
+
+
 def persist_completed_llm_row(
     session: Session,
     extraction_id,
@@ -175,9 +200,19 @@ def persist_completed_llm_row(
     if row is None or row.source != "llm" or row.status != "pending":
         return False
     old_key = duplicate_key(row.supplier_name_norm, row.invoice_number_norm)
-    supplier = normalize_supplier(fields["supplier_name"]) if fields.get("supplier_name") else None
+    standard_fields = {key: value for key, value in fields.items() if key != "additional_fields"}
+    additional_fields = _register_additional_field_labels(
+        session, validate_stored_additional_fields(fields.get("additional_fields", {}))
+    )
+    supplier = (
+        normalize_supplier(standard_fields["supplier_name"])
+        if standard_fields.get("supplier_name")
+        else None
+    )
     number = (
-        normalize_invoice_number(fields["invoice_number"]) if fields.get("invoice_number") else None
+        normalize_invoice_number(standard_fields["invoice_number"])
+        if standard_fields.get("invoice_number")
+        else None
     )
     new_key = duplicate_key(supplier, number)
     _lock_keys(session, {old_key, new_key})
@@ -192,14 +227,19 @@ def persist_completed_llm_row(
         .values(
             status="completed",
             error_code=None,
-            fields=fields,
+            fields=standard_fields,
+            additional_fields=additional_fields,
             invoice_number_norm=number,
             supplier_name_norm=supplier,
             invoice_date=(
-                fields["invoice_date"]["iso"] if fields.get("invoice_date") is not None else None
+                standard_fields["invoice_date"]["iso"]
+                if standard_fields.get("invoice_date") is not None
+                else None
             ),
-            currency=fields.get("currency"),
-            total_amount=Decimal(fields["total"]) if fields.get("total") is not None else None,
+            currency=standard_fields.get("currency"),
+            total_amount=Decimal(standard_fields["total"])
+            if standard_fields.get("total") is not None
+            else None,
             model=model,
             prompt_version=prompt_version,
         )
@@ -215,7 +255,12 @@ def persist_completed_llm_row(
     return True
 
 
-def apply_manual_patch(session: Session, extraction: InvoiceExtraction, patch: dict) -> None:
+def apply_manual_patch(
+    session: Session,
+    extraction: InvoiceExtraction,
+    patch: dict,
+    additional_fields: dict | None = None,
+) -> None:
     old_fields = dict(extraction.fields or {})
     fields = old_fields | patch
     old_key = duplicate_key(extraction.supplier_name_norm, extraction.invoice_number_norm)
@@ -231,8 +276,15 @@ def apply_manual_patch(session: Session, extraction: InvoiceExtraction, patch: d
     parsed_date = date.fromisoformat(date_value) if date_value else None
     total = Decimal(fields["total"]) if fields.get("total") is not None else None
     if extraction.original_fields is None:
-        extraction.original_fields = old_fields
+        extraction.original_fields = {
+            **old_fields,
+            "additional_fields": dict(extraction.additional_fields or {}),
+        }
     extraction.fields = fields
+    if additional_fields is not None:
+        extraction.additional_fields = _register_additional_field_labels(
+            session, validate_stored_additional_fields(additional_fields)
+        )
     extraction.source = "manual"
     extraction.status = "completed"
     extraction.error_code = None

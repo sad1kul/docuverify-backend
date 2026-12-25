@@ -39,6 +39,7 @@ class ExtractionResponse(BaseModel):
     error_code: str | None
     source: str
     fields: dict[str, Any]
+    additional_fields: dict[str, Any]
     original_fields: dict[str, Any] | None
     review_status: str
     invoice_number_norm: str | None

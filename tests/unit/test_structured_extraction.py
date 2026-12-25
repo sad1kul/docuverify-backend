@@ -8,6 +8,7 @@ from pydantic import SecretStr
 
 from app.core.config import Settings
 from app.services.structured_extraction import (
+    OUTPUT_SCHEMA,
     ModelFailure,
     _parse_date,
     _transport,
@@ -41,9 +42,175 @@ def output(**overrides):
         "total": item("115.00", "Total 115.00"),
         "currency": item("USD", "Currency USD"),
         "line_items": [],
+        "additional_fields": [],
     }
     fields.update(overrides)
     return fields
+
+
+def additional(
+    label, value, evidence, *, original_label=None, page=1, confidence=0.8, status="found"
+):
+    return {
+        "label": label,
+        "original_label": original_label or label,
+        "value": value,
+        "page": page,
+        "evidence": evidence,
+        "confidence": confidence,
+        "status": status,
+    }
+
+
+def test_additional_fields_schema_is_strict_and_every_property_is_required():
+    assert "additional_fields" in OUTPUT_SCHEMA["required"]
+    schema = OUTPUT_SCHEMA["properties"]["additional_fields"]
+    item = schema["items"]
+    assert item["additionalProperties"] is False
+    assert set(item["required"]) == {
+        "label",
+        "original_label",
+        "value",
+        "page",
+        "evidence",
+        "confidence",
+        "status",
+    }
+    assert item["properties"]["status"]["enum"] == ["found", "uncertain"]
+    assert item["properties"]["value"]["type"] == ["string", "number", "null"]
+
+
+def test_additional_field_aliases_merge_and_exact_duplicates_collapse():
+    response = output(
+        additional_fields=[
+            additional("PO Number", "PO-45", "PO Number: PO-45", original_label="PO Number"),
+            additional(
+                "Purchase Order", "PO-45", "Purchase Order: PO-45", original_label="Purchase Order"
+            ),
+        ]
+    )
+    result, _issues, _review, _key = validate_response(
+        response,
+        [{"page_number": 1, "text": "PO Number: PO-45\nPurchase Order: PO-45"}],
+        False,
+    )
+    field = result["additional_fields"]["purchase_order_number"]
+    assert field["label"] == "Purchase order number"
+    assert field["original_labels"] == ["PO Number", "Purchase Order"]
+    assert len(field["values"]) == 1
+
+
+def test_additional_fields_preserve_multiple_values_without_inventing_conflict():
+    result, _issues, _review, _key = validate_response(
+        output(
+            additional_fields=[
+                additional("Payment reference", "REF-1", "Payment reference: REF-1"),
+                additional("Payment reference", "REF-2", "Payment reference: REF-2"),
+            ]
+        ),
+        [{"page_number": 1, "text": "Payment reference: REF-1\nPayment reference: REF-2"}],
+        False,
+    )
+    values = result["additional_fields"]["payment_reference"]["values"]
+    assert [item["value"] for item in values] == ["REF-1", "REF-2"]
+    assert [item["status"] for item in values] == ["found", "found"]
+
+
+def test_additional_field_uncertain_and_explicit_contradiction_states():
+    result, issues, _review, _key = validate_response(
+        output(
+            additional_fields=[
+                additional(
+                    "Account number", None, None, page=None, confidence=None, status="uncertain"
+                ),
+                additional(
+                    "Due date",
+                    "2026-07-10",
+                    "Due date: 2026-07-10\nDue date: 2026-07-12",
+                ),
+            ]
+        ),
+        [{"page_number": 1, "text": "Due date: 2026-07-10\nDue date: 2026-07-12"}],
+        False,
+    )
+    assert result["additional_fields"]["account_number"]["values"][0]["status"] == "uncertain"
+    due = result["additional_fields"]["due_date"]["values"][0]
+    assert due["status"] == "conflicting" and due["value"] == "2026-07-10"
+    assert any(issue.field == "additional_fields[0]" for issue in issues)
+
+
+def test_additional_found_null_is_normalized_to_uncertain():
+    result, issues, _review, _key = validate_response(
+        output(
+            additional_fields=[additional("Account number", None, None, page=None, confidence=None)]
+        ),
+        [{"page_number": 1, "text": "Account number: unreadable"}],
+        False,
+    )
+    value = result["additional_fields"]["account_number"]["values"][0]
+    assert value["status"] == "uncertain" and value["value"] is None
+    assert any(issue.field == "additional_fields[0]" for issue in issues)
+
+
+def test_additional_fields_unknown_slug_fallback_and_numeric_value():
+    result, _issues, _review, _key = validate_response(
+        output(additional_fields=[additional("發票號碼", 12.5, "發票號碼: 12.5")]),
+        [{"page_number": 1, "text": "發票號碼: 12.5"}],
+        False,
+    )
+    key = next(iter(result["additional_fields"]))
+    assert key.startswith("field_")
+    assert result["additional_fields"][key]["values"][0]["value"] == 12.5
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {
+            "label": "PO",
+            "original_label": "PO",
+            "value": "1",
+            "page": 0,
+            "evidence": "PO: 1",
+            "confidence": None,
+            "status": "found",
+        },
+        {
+            "label": "PO",
+            "original_label": "PO",
+            "value": [],
+            "page": 1,
+            "evidence": "PO: 1",
+            "confidence": None,
+            "status": "found",
+        },
+        {
+            "label": "PO",
+            "original_label": "PO",
+            "value": "1",
+            "page": 1,
+            "evidence": "x" * 501,
+            "confidence": None,
+            "status": "found",
+        },
+        {
+            "label": "PO",
+            "original_label": "PO",
+            "value": "1",
+            "page": 1,
+            "evidence": "PO: 1",
+            "confidence": 1.1,
+            "status": "found",
+        },
+    ],
+)
+def test_invalid_additional_field_limits_fail_extraction(field):
+    with pytest.raises(ModelFailure, match="llm_invalid_response"):
+        validate_response(
+            output(additional_fields=[field]),
+            [{"page_number": 1, "text": "PO: 1"}],
+            False,
+        )
 
 
 @pytest.mark.parametrize(
