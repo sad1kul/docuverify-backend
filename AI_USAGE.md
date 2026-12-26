@@ -188,12 +188,57 @@ Pillow corrupt EXIF warning.
 
 ### Checkpoint C structured extraction
 
-Structured extraction sends synthetic or user-provided invoice text to Groq's
-chat-completions API using the configured model (default `gpt-oss-120b`). The
-request contains the selected page windows for ordinary invoices or serialized
-ledger rows in bounded chunks. Text is delimited as untrusted data, tools are
-disabled, temperature is zero, and the response uses a strict JSON schema. The
-Groq key is read from `GROQ_API_KEY` and is not logged. Unit and integration
-tests inject fake transports and use synthetic invoice text only; they never
-call Groq. No model accuracy has been measured against real invoices; that
-evaluation is deferred to Checkpoint D.
+The field-extraction worker calls Groq only after local page extraction and
+segmentation have produced pending LLM-backed invoice records. Inspection,
+page extraction, segmentation, and the `no_invoice_detected` decision are not
+LLM calls. OCR uses the local `tesseract` executable; page images are not sent
+to an OCR provider by this code.
+
+The transport sends an HTTPS POST to Groq's OpenAI-compatible chat-completions
+endpoint. The configured model is `groq_model`, whose default is
+`openai/gpt-oss-120b`. The request uses temperature zero, a strict JSON schema,
+and no tools. The system prompt treats supplied document data as untrusted.
+`GROQ_API_KEY` is loaded into the `groq_api_key` `SecretStr` setting and used as
+the bearer authorization value. If it is absent, the request fails as
+`llm_unavailable`. The key is not included in application log messages.
+
+For a regular invoice record, the worker sends page numbers and extracted page
+text from that segment, plus the record index, evidence page, and planned record
+text. At most eight pages are sent: all pages for segments of up to eight pages,
+otherwise the first four and last four. Each page's text is limited to 6,000
+characters by retaining its beginning and end. A PDF segment longer than 40
+pages is rejected before a request. For ledger-like input, requests contain at
+most 25 rows, each with a record index, evidence page, and up to 6,000
+characters of row text (the first and last 3,000 characters when truncated).
+The request contains extracted text, not the original file or page image.
+
+The request timeout defaults to 45 seconds. `llm_max_retries` defaults to 3
+retries after the initial attempt, with bounded backoff; therefore one worker
+request may make up to four HTTP attempts. HTTP 429 and 5xx responses and
+transport timeouts are retried. Other HTTP errors and invalid structured
+responses become extraction failures. The code does not log request text,
+response bodies, or the API key. Its provider log records the HTTP status;
+worker logs record extraction identifiers and failure codes or exception types.
+
+After structural and evidence validation, the application stores normalized
+fields, additional fields, model name, and prompt version in the
+`invoice_extractions` row, and stores validation issues in the associated issue
+records. Failed rows store an error code. The inspected path does not create a
+separate request/response transcript log.
+
+### Stage 1 processing states verification (2026-12-26)
+
+The reported backend unit suite passed 286 tests; Ruff and the Ruff format
+check passed. The reported full backend integration suite had 89 passed, 6
+failed, 0 errors, and 0 skipped. Four failures involved database connection
+timeouts or their resulting storage-unavailable response; one spawned-worker
+test timed out; one fixture failure passed in a targeted rerun after correction.
+The full integration suite was not rerun after that correction, so its result
+remains unresolved. It did not establish a clean full-suite pass.
+
+The reported frontend lint and typecheck passed, 58 tests passed, and the
+production build passed. The reported test runs and the current idle-worker
+check made no external provider calls. During an earlier interrupted local
+worker start, the worker picked up three existing jobs; whether that run made
+provider calls is unknown. No claim is made here that a video verified stage
+progression or HTTP 409 behavior.

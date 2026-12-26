@@ -21,7 +21,7 @@ from app.schemas.documents import (
     UploadResponse,
 )
 from app.services.documents import ingest
-from app.services.jobs import retry_document
+from app.services.jobs import rescan_document, retry_document
 from app.services.storage import IngestionError, receive_files
 
 router = APIRouter(
@@ -138,6 +138,8 @@ def get_status(document_id: UUID, request: Request):
         return StatusResponse(
             document_id=document.id,
             status=document.status,
+            processing_outcome=document.processing_outcome,
+            active_stage=document.active_stage,
             job=JobResponse.model_validate(job) if job else None,
             total_pages=session.scalar(
                 select(func.count())
@@ -175,6 +177,14 @@ def get_status(document_id: UUID, request: Request):
 @router.post("/{document_id}/retry", response_model=JobResponse, status_code=202)
 def retry(document_id: UUID, request: Request):
     job = retry_document(request.app.state.document_engine, request.app.state.settings, document_id)
+    return JobResponse.model_validate(job)
+
+
+@router.post("/{document_id}/rescan", response_model=JobResponse, status_code=202)
+def rescan(document_id: UUID, request: Request):
+    job = rescan_document(
+        request.app.state.document_engine, request.app.state.settings, document_id
+    )
     return JobResponse.model_validate(job)
 
 

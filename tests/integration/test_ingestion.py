@@ -408,3 +408,59 @@ def test_manual_retry_fences_old_token_before_recovery(runtime, monkeypatch):
     monkeypatch.setattr("app.services.jobs.requeue_stale", recovery_after_reset)
     assert client.post(f"/api/v1/documents/{doc}/retry").status_code == 202
     assert execute(engine, config, doc).status == "completed"
+
+
+def test_parallel_rescan_uses_document_lock_and_enqueues_once(runtime):
+    engine, config, client = runtime
+    document_id = UUID(upload(client).json()["results"][0]["document_id"])
+    with Session(engine) as session, session.begin():
+        document = session.get(Document, document_id)
+        document.status = "extracted"
+        job = session.scalar(select(ProcessingJob).where(ProcessingJob.document_id == document_id))
+        job.status = "completed"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(
+            pool.map(lambda _: client.post(f"/api/v1/documents/{document_id}/rescan"), range(2))
+        )
+    assert sorted(response.status_code for response in responses) == [202, 409]
+    assert "Processing is already in progress" in next(
+        response.text for response in responses if response.status_code == 409
+    )
+    with Session(engine) as session:
+        active = list(
+            session.scalars(
+                select(ProcessingJob).where(
+                    ProcessingJob.document_id == document_id,
+                    ProcessingJob.job_type == "inspection",
+                    ProcessingJob.status.in_(["queued", "running"]),
+                )
+            )
+        )
+        document = session.get(Document, document_id)
+        assert len(active) == 1
+        assert document.status == "queued"
+        assert document.processing_outcome is None and document.active_stage is None
+
+
+def test_rescan_rejects_active_field_extraction_job(runtime):
+    engine, config, client = runtime
+    document_id = UUID(upload(client).json()["results"][0]["document_id"])
+    with Session(engine) as session, session.begin():
+        document = session.get(Document, document_id)
+        document.status = "extracted"
+        document.processing_outcome = "extracted"
+        inspection = session.scalar(
+            select(ProcessingJob).where(ProcessingJob.document_id == document_id)
+        )
+        inspection.status = "completed"
+        session.add(
+            ProcessingJob(
+                document_id=document_id,
+                job_type="field_extraction",
+                status="running",
+                rq_job_id=f"{config.rq_queue}-{uuid4().hex}",
+            )
+        )
+    response = client.post(f"/api/v1/documents/{document_id}/rescan")
+    assert response.status_code == 409
+    assert response.json() == {"error": "Processing is already in progress"}

@@ -48,6 +48,8 @@ def retry_field_extraction(engine, config: Settings, document_id):
         )
         session.add(job)
         session.flush()
+        document.active_stage = "extracting"
+        document.processing_outcome = None
         job_id = job.id
     dispatch(engine, config, job_id, token)
     with Session(engine) as session:

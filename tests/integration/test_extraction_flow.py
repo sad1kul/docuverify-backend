@@ -55,6 +55,99 @@ def test_csv_chain_retry_and_page_api(runtime):
         assert page.attempts == 1
 
 
+def test_verified_blank_pdf_with_no_invoice_header_finishes_without_llm_records(
+    runtime, monkeypatch
+):
+    from app.models import InvoiceExtraction, InvoiceSegment
+    from tests.synthetic import pdf_bytes
+
+    engine, config, client = runtime
+    monkeypatch.setattr("app.workers.extraction.dispatch", lambda *_args: True)
+    response = client.post(
+        "/api/v1/documents",
+        files={"files": ("blank.pdf", pdf_bytes(), "application/pdf")},
+    )
+    document_id = UUID(response.json()["results"][0]["document_id"])
+    with Session(engine) as session:
+        inspection_job = session.scalar(
+            select(ProcessingJob).where(
+                ProcessingJob.document_id == document_id,
+                ProcessingJob.job_type == "inspection",
+            )
+        )
+        inspection_id, inspection_token = inspection_job.id, inspection_job.rq_job_id
+    run_inspection(engine, config, inspection_id, inspection_token)
+    with Session(engine) as session:
+        extraction_job = session.scalar(
+            select(ProcessingJob).where(
+                ProcessingJob.document_id == document_id,
+                ProcessingJob.job_type == "extraction",
+            )
+        )
+        job_id, token = extraction_job.id, extraction_job.rq_job_id
+    run_extraction(engine, config, job_id, token)
+    document = client.get(f"/api/v1/documents/{document_id}").json()
+    assert (document["status"], document["processing_outcome"], document["active_stage"]) == (
+        "extracted",
+        "no_invoice_detected",
+        None,
+    )
+    with Session(engine) as session:
+        segment = session.scalar(
+            select(InvoiceSegment).where(InvoiceSegment.document_id == document_id)
+        )
+        count = session.scalar(
+            select(func.count())
+            .select_from(InvoiceExtraction)
+            .join(InvoiceSegment, InvoiceExtraction.segment_id == InvoiceSegment.id)
+            .where(InvoiceSegment.document_id == document_id)
+        )
+        assert segment.reasons == ["no_invoice_header_found", "blank_page_attached"]
+        assert count == 0
+
+
+def test_missing_page_record_cannot_produce_no_invoice_outcome(runtime):
+    engine, config, client = runtime
+    response = client.post(
+        "/api/v1/documents",
+        files={
+            "files": (
+                "missing-page.csv",
+                b"notes,value\nno invoice header,none\n",
+                "text/csv",
+            )
+        },
+    )
+    assert response.status_code == 202
+    document_id = UUID(response.json()["results"][0]["document_id"])
+    with Session(engine) as session:
+        inspection_job = session.scalar(
+            select(ProcessingJob).where(
+                ProcessingJob.document_id == document_id,
+                ProcessingJob.job_type == "inspection",
+            )
+        )
+        inspection_id, inspection_token = inspection_job.id, inspection_job.rq_job_id
+    run_inspection(engine, config, inspection_id, inspection_token)
+    with Session(engine) as session, session.begin():
+        document = session.get(Document, document_id)
+        document.page_count = 2
+        extraction_job = session.scalar(
+            select(ProcessingJob).where(
+                ProcessingJob.document_id == document_id,
+                ProcessingJob.job_type == "extraction",
+            )
+        )
+        extraction_id, extraction_token = extraction_job.id, extraction_job.rq_job_id
+    run_extraction(engine, config, extraction_id, extraction_token)
+    detail = client.get(f"/api/v1/documents/{document_id}").json()
+    assert (detail["status"], detail["processing_outcome"], detail["active_stage"]) == (
+        "partially_extracted",
+        "partially_extracted",
+        None,
+    )
+
+
 def test_partial_retry_preserves_success(runtime, monkeypatch):
     from app.services.storage import IngestionError
     from tests.synthetic import pdf_bytes
@@ -582,7 +675,8 @@ def test_exhausted_recovery_preserves_999_successes_and_retry_resumes(runtime, m
     assert recover_job(engine, config, job_id, now() - timedelta(seconds=300)) is None
     with Session(engine) as session:
         document = session.get(Document, document_id)
-        assert document.status == "partially_extracted"
+        assert document.status == "failed"
+        assert document.processing_outcome == "failed" and document.active_stage is None
         assert (
             session.scalar(
                 select(func.count())

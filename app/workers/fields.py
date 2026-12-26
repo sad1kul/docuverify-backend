@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings, postgres_url
 from app.models import Document, DocumentPage, InvoiceExtraction, InvoiceSegment, ProcessingJob
-from app.services.field_records import initialize_records
+from app.services.field_records import initialize_records, reconcile_field_extractions
 from app.services.jobs import now
 from app.services.records import LEDGER_CHUNK_ROWS, plan_records
 from app.services.structured_extraction import (
@@ -57,9 +57,12 @@ def _claim(engine, job_id: UUID, token: str):
             job.status = "failed"
             job.error = "Field extraction attempt limit exhausted"
             job.finished_at = now()
+            reconcile_field_extractions(session, document.id)
             return None
         job.status = "running"
         job.started_at = job.heartbeat_at = now()
+        document.active_stage = "extracting"
+        document.processing_outcome = None
         initialize_records(session, document.id)
         return job.attempts, document.id
 
@@ -252,10 +255,15 @@ def _finish(engine, job_id, document_id, token, attempt):
         require_attempt(job, token, attempt)
         pending = initialize_records(session, document_id)
         if pending:
+            document = session.get(Document, document_id)
+            if document is not None:
+                document.active_stage = "extracting"
+                document.processing_outcome = None
             return False
         job.status = "completed"
         job.error = None
         job.finished_at = job.heartbeat_at = now()
+        reconcile_field_extractions(session, document_id)
         return True
 
 

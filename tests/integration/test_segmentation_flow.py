@@ -268,7 +268,9 @@ def test_forced_segmentation_error_keeps_extracted(runtime, monkeypatch, caplog)
     )
     run_extraction(engine, config, job, token)
     with Session(engine) as session:
-        assert session.get(Document, doc).status == "extracted"
+        document = session.get(Document, doc)
+        assert document.status == "extracted"
+        assert document.processing_outcome == "failed" and document.active_stage is None
         assert (
             list(session.scalars(select(InvoiceSegment).where(InvoiceSegment.document_id == doc)))
             == []
@@ -328,6 +330,8 @@ def test_database_segmentation_failure_rolls_back_automatic_delete(runtime, monk
             segment.source,
         )
         assert after == before
-        assert session.get(Document, doc).status == "extracted"
+        document = session.get(Document, doc)
+        assert document.status == "extracted"
+        assert document.processing_outcome == "failed" and document.active_stage is None
         assert session.get(ProcessingJob, job).status == "completed"
     assert "IntegrityError" in caplog.text

@@ -31,6 +31,10 @@ class DocumentResponse(BaseModel):
     mime_type: str
     size_bytes: int
     status: DocumentStatus
+    processing_outcome: (
+        Literal["extracted", "no_invoice_detected", "failed", "partially_extracted"] | None
+    )
+    active_stage: Literal["inspecting", "segmenting", "extracting"] | None
     page_count: int | None
     error: str | None
     created_at: datetime
@@ -56,6 +60,10 @@ class JobResponse(BaseModel):
 class StatusResponse(BaseModel):
     document_id: UUID
     status: DocumentStatus
+    processing_outcome: (
+        Literal["extracted", "no_invoice_detected", "failed", "partially_extracted"] | None
+    )
+    active_stage: Literal["inspecting", "segmenting", "extracting"] | None
     job: JobResponse | None
     total_pages: int = 0
     succeeded_pages: int = 0
@@ -99,6 +107,10 @@ class UploadOutcome(BaseModel):
     document_id: UUID | None = None
     processing_job_id: UUID | None = None
     status: DocumentStatus | None = None
+    processing_outcome: (
+        Literal["extracted", "no_invoice_detected", "failed", "partially_extracted"] | None
+    ) = None
+    active_stage: Literal["inspecting", "segmenting", "extracting"] | None = None
     error: str | None = None
 
 

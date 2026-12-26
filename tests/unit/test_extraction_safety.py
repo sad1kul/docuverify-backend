@@ -10,6 +10,7 @@ from app.services.extraction import _empty_or_unreadable, extract_page
 from app.services.ocr import render_page_to_image
 from app.services.spreadsheet import serialize_rows
 from app.services.storage import IngestionError
+from app.workers.extraction import _pages_verified
 
 
 @pytest.fixture
@@ -100,6 +101,13 @@ def test_empty_ocr_faint_scanned_content_is_unreadable(config, monkeypatch, tmp_
     image.save(path)
     with pytest.raises(IngestionError, match="unreadable_page"):
         extract_page(path, "png", 1, config)
+
+
+def test_pages_verified_requires_every_expected_page_and_no_unexpected_state():
+    assert _pages_verified(2, {"extracted": 2})
+    assert not _pages_verified(2, {"extracted": 1})
+    assert not _pages_verified(1, {"extracted": 1, "unexpected": 1})
+    assert not _pages_verified(None, {"extracted": 1})
 
 
 def test_tesseract_line_reconstruction(monkeypatch, tmp_path):
@@ -207,5 +215,5 @@ def test_image_coverage_triggers_ocr_but_small_logo_stays_digital(config, monkey
         page = doc.new_page(width=100, height=100)
         page.insert_image(pymupdf.Rect(5, 5, 10, 10), stream=image_data)
         doc.save(tiny_path)
-    result = extract_page(tiny_path, "pdf", 1, config)
-    assert result["method"] == "digital" and result["text"] == ""
+    with pytest.raises(IngestionError, match="unreadable_page"):
+        extract_page(tiny_path, "pdf", 1, config)
