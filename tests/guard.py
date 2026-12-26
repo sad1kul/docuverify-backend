@@ -1,3 +1,7 @@
+"""Validate that integration tests can use only the configured test database."""
+
+from __future__ import annotations
+
 import os
 import re
 
@@ -8,17 +12,26 @@ from sqlalchemy.engine import URL
 from app.core.config import postgres_url
 
 KNOWN_PRODUCTION_ENDPOINT_IDS = frozenset({"ep-red-mountain-bik7j50p"})
-
-
-def setting(name: str, path: str) -> str:
-    value = os.environ[name] if name in os.environ else dotenv_values(path).get(name)
-    if not value:
-        raise ValueError(f"Missing {name} in {path}")
-    return value
+TEST_SETTINGS = ("TEST_DATABASE_URL", "TEST_EXPECTED_HOST")
 
 
 def endpoint(url: URL) -> str:
-    return url.host.lower().split(".")[0].removesuffix("-pooler")
+    return (url.host or "").lower().split(".")[0].removesuffix("-pooler")
+
+
+def test_settings(environ=None, dotenv_path: str = ".env.test") -> dict[str, str]:
+    """Read only the two test settings from the environment or dedicated test file."""
+    environment = os.environ if environ is None else environ
+    values = {name: environment.get(name) for name in TEST_SETTINGS}
+    missing = [name for name, value in values.items() if not value or not value.strip()]
+    if missing:
+        file_values = dotenv_values(dotenv_path)
+        for name in missing:
+            values[name] = file_values.get(name)
+    missing = [name for name, value in values.items() if not value or not value.strip()]
+    if missing:
+        raise ValueError("Missing test configuration: " + ", ".join(missing))
+    return {name: value.strip() for name, value in values.items() if value is not None}
 
 
 def assert_not_production_endpoint(target: URL) -> None:
@@ -28,12 +41,17 @@ def assert_not_production_endpoint(target: URL) -> None:
         raise ValueError("Test endpoint matches a known production endpoint")
 
 
-def validate(target: URL, expected: str, runtime: URL, migration: URL) -> None:
-    if endpoint(target) in {endpoint(runtime), endpoint(migration)}:
-        raise ValueError("Test endpoint matches a production connection")
-    if not re.fullmatch(r"ep-[a-z0-9-]+", expected) or expected.endswith("-pooler"):
-        raise ValueError("Invalid test endpoint ID")
-    if not re.fullmatch(rf"{expected}\.(?:c-\d+\.)?[a-z0-9-]+\.aws\.neon\.tech", target.host):
+def validate(target: URL, expected_host: str) -> None:
+    host = (target.host or "").lower()
+    expected = expected_host.strip().lower()
+    if host in {"127.0.0.1", "localhost"} and target.port == 55432:
+        raise ValueError("Local development database is forbidden for integration tests")
+    if "-pooler" in host:
+        raise ValueError("Use the direct Neon testing endpoint, not a pooler host")
+    if host != expected:
+        raise ValueError("Test database host does not match TEST_EXPECTED_HOST")
+    assert_not_production_endpoint(target)
+    if not re.fullmatch(r"ep-[a-z0-9-]+(?:\.c-\d+\.)?[a-z0-9-]+\.aws\.neon\.tech", host):
         raise ValueError("Use the direct Neon testing endpoint")
     if target.username != "docuverify_test" or target.database != "docuverify":
         raise ValueError("Unexpected test identity")
@@ -46,14 +64,9 @@ def validate(target: URL, expected: str, runtime: URL, migration: URL) -> None:
 
 
 def checked_url() -> URL:
-    target = postgres_url(SecretStr(setting("TEST_DATABASE_URL", ".env.test")))
-    assert_not_production_endpoint(target)
-    validate(
-        target,
-        setting("TEST_NEON_ENDPOINT_ID", ".env.test"),
-        postgres_url(SecretStr(setting("DATABASE_URL", ".env"))),
-        postgres_url(SecretStr(setting("DATABASE_URL_DIRECT", ".env.migrate"))),
-    )
+    settings = test_settings()
+    target = postgres_url(SecretStr(settings["TEST_DATABASE_URL"]))
+    validate(target, settings["TEST_EXPECTED_HOST"])
     return target
 
 

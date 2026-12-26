@@ -1,4 +1,3 @@
-import os
 from uuid import uuid4
 
 import pytest
@@ -6,10 +5,6 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.pool import NullPool
 
 from tests.guard import checked_url, endpoint
-
-# Keep the guard from loading .env.migrate during test runs. Its test target,
-# runtime URL, TLS, role, database, endpoint pin, and schema checks still run.
-os.environ.setdefault("DATABASE_URL_DIRECT", "postgresql://guard-only.invalid/docuverify")
 
 
 @pytest.fixture(scope="session")

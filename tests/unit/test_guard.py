@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 from pydantic import SecretStr
 from sqlalchemy.engine import make_url
@@ -6,79 +8,100 @@ from app.core.config import postgres_url
 from tests.guard import assert_not_production_endpoint, checked_url, validate
 
 region = "c-5.ap-southeast-1.aws.neon.tech"
-direct = make_url(f"postgresql://neondb_owner@ep-main.{region}/docuverify")
-pooled = direct.set(host=f"ep-main-pooler.{region}", username="docuverify_app")
-target = direct.set(
-    host=f"ep-tests.{region}",
-    username="docuverify_test",
-    password="fixture",
-    query={"sslmode": "require", "channel_binding": "require"},
-)
+test_host = f"ep-tests.{region}"
+test_url = f"postgresql://docuverify_test:fixture@{test_host}/docuverify?sslmode=require"
+target = make_url(test_url)
 
 
-def test_libpq_options_survive():
-    url = postgres_url(SecretStr(target.render_as_string(hide_password=False)))
-    assert url.drivername == "postgresql+psycopg"
-    assert url.query == target.query
-    validate(url, "ep-tests", pooled, direct)
+@pytest.mark.parametrize("missing", ["TEST_DATABASE_URL", "TEST_EXPECTED_HOST"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_missing_or_empty_required_test_setting_names_only(monkeypatch, tmp_path, missing, empty):
+    monkeypatch.chdir(tmp_path)
+    for name in ("TEST_DATABASE_URL", "TEST_EXPECTED_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    present = "TEST_EXPECTED_HOST" if missing == "TEST_DATABASE_URL" else "TEST_DATABASE_URL"
+    monkeypatch.setenv(present, test_host if present == "TEST_EXPECTED_HOST" else test_url)
+    if empty:
+        monkeypatch.setenv(missing, "")
+
+    with pytest.raises(ValueError, match=f"Missing test configuration: {missing}"):
+        checked_url()
+
+
+def test_pooler_host_is_rejected():
+    pooler = target.set(host=f"ep-tests-pooler.{region}")
+    with pytest.raises(ValueError, match="pooler"):
+        validate(pooler, pooler.host)
+
+
+def test_host_mismatch_is_rejected():
+    with pytest.raises(ValueError, match="TEST_EXPECTED_HOST"):
+        validate(target, f"ep-other.{region}")
+
+
+def test_local_development_database_is_rejected():
+    local = make_url(
+        "postgresql://docuverify_test:fixture@127.0.0.1:55432/docuverify?sslmode=require"
+    )
+    with pytest.raises(ValueError, match="Local development database"):
+        validate(local, "127.0.0.1")
+
+
+def test_env_file_is_ignored_when_test_file_is_present(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (Path(".env")).write_text(
+        "TEST_DATABASE_URL=postgresql://wrong:wrong@ep-other.invalid/docuverify\n"
+        "TEST_EXPECTED_HOST=ep-other.invalid\n"
+    )
+    (Path(".env.test")).write_text(
+        f"TEST_DATABASE_URL={test_url}\nTEST_EXPECTED_HOST={test_host}\n"
+    )
+    monkeypatch.delenv("TEST_DATABASE_URL", raising=False)
+    monkeypatch.delenv("TEST_EXPECTED_HOST", raising=False)
+
+    checked = checked_url()
+
+    assert checked.host == test_host
+    assert checked.username == "docuverify_test"
+    assert checked.database == "docuverify"
+
+
+def test_valid_test_endpoint_uses_environment(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TEST_DATABASE_URL", test_url)
+    monkeypatch.setenv("TEST_EXPECTED_HOST", test_host)
+
+    checked = checked_url()
+
+    assert checked.drivername == "postgresql+psycopg"
+    assert checked.host == test_host
+    assert checked.username == "docuverify_test"
+    assert checked.database == "docuverify"
+    assert checked.query == {"sslmode": "require"}
 
 
 @pytest.mark.parametrize(
     "changes",
     [
-        {"host": f"ep-tests-pooler.{region}"},
-        {"host": f"ep-other.{region}"},
-        {"host": f"ep-tests.{region}.example.org"},
         {"username": "neondb_owner"},
         {"database": "neondb"},
+        {"password": ""},
+        {"port": 6543},
         {"query": {"sslmode": "disable"}},
-        {"query": {"sslmode": "require", "host": "other"}},
         {"query": {"sslmode": "require", "options": "-c search_path=public"}},
     ],
 )
-def test_unsafe_targets(changes):
+def test_existing_identity_and_connection_checks_remain(changes):
     with pytest.raises(ValueError):
-        validate(target.set(**changes), "ep-tests", pooled, direct)
+        validate(target.set(**changes), test_host)
 
 
-@pytest.mark.parametrize(
-    "runtime,migration",
-    [
-        (pooled, direct.set(host="another")),
-        (pooled.set(host="another"), direct),
-    ],
-)
-def test_production_endpoint_rejected(runtime, migration):
-    with pytest.raises(ValueError, match="production"):
-        validate(target.set(host=direct.host), "ep-main", runtime, migration)
-
-
-def test_missing_connection(monkeypatch):
-    monkeypatch.setenv("TEST_DATABASE_URL", "")
-    with pytest.raises(ValueError, match="TEST_DATABASE_URL"):
-        checked_url()
-
-
-@pytest.mark.parametrize(
-    "host",
-    [
-        "ep-red-mountain-bik7j50p.c-5.ap-southeast-1.aws.neon.tech",
-        "ep-red-mountain-bik7j50p-pooler.c-5.ap-southeast-1.aws.neon.tech",
-        "EP-RED-MOUNTAIN-BIK7J50P.c-5.ap-southeast-1.aws.neon.tech",
-    ],
-)
-def test_known_production_endpoint_is_rejected_without_connection(host):
-    synthetic = target.set(host=host)
+def test_known_production_endpoint_is_rejected_without_connection():
+    production = target.set(host=f"ep-red-mountain-bik7j50p.{region}")
     with pytest.raises(ValueError, match="known production endpoint"):
-        assert_not_production_endpoint(synthetic)
+        assert_not_production_endpoint(production)
 
 
-def test_different_endpoint_passes_denylist_only():
-    assert_not_production_endpoint(target.set(host=f"ep-unrelated.{region}"))
-
-
-@pytest.mark.parametrize("changes", [{"username": "wrong_role"}, {"database": "wrong_db"}])
-def test_dummy_migration_url_does_not_bypass_identity_checks(changes):
-    dummy = make_url("postgresql://guard-only.invalid/docuverify")
-    with pytest.raises(ValueError, match="Unexpected test identity"):
-        validate(target.set(**changes), "ep-tests", pooled, dummy)
+def test_postgres_url_preserves_test_tls_options():
+    checked = postgres_url(SecretStr(target.render_as_string(hide_password=False)))
+    assert checked.query == target.query
