@@ -67,7 +67,7 @@ def test_enqueue_failure_and_real_spawn_worker(isolated_queue, monkeypatch):
 from redis import Redis
 from rq import SpawnWorker
 from app.core.config import Settings
-config = Settings()
+config = Settings(_env_file=None)
 with Redis.from_url(config.redis_url.get_secret_value()) as redis:
     SpawnWorker([config.rq_queue], connection=redis, name=config.rq_queue).work(
         burst=True, logging_level="WARNING")
