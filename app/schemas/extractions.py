@@ -39,6 +39,22 @@ class SuggestionResponse(BaseModel):
     kind: str
 
 
+class AiSuggestionItem(BaseModel):
+    field_key: str
+    current_value: Any
+    proposed_value: Any
+    reason: str
+    confidence: str
+    evidence: str
+    applicable: bool
+
+
+class AiSuggestionsResponse(BaseModel):
+    items: list[AiSuggestionItem]
+    dropped_count: int
+    model: str
+
+
 class ExtractionResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
