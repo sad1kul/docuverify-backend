@@ -25,6 +25,7 @@ from app.services.additional_fields import AdditionalFieldError, apply_additiona
 from app.services.field_jobs import retry_field_extraction
 from app.services.storage import IngestionError
 from app.services.structured_extraction import normalize_invoice_number, normalize_supplier
+from app.services.suggestions import build_suggestions
 from app.services.validation import apply_manual_patch
 
 router = APIRouter(prefix="/api/v1", tags=["extractions"])
@@ -58,10 +59,22 @@ def _detail(session: Session, row: InvoiceExtraction):
         .where(ValidationIssue.extraction_id == row.id)
         .order_by(ValidationIssue.created_at, ValidationIssue.id)
     )
+    document_outcome = session.scalar(
+        select(Document.processing_outcome)
+        .join(InvoiceSegment, InvoiceSegment.document_id == Document.id)
+        .where(InvoiceSegment.id == row.segment_id)
+    )
     return ExtractionDetail.model_validate(
         {
             **_row_payload(row),
             "issues": [IssueResponse.model_validate(issue) for issue in issues],
+            "suggestions": build_suggestions(
+                status=row.status,
+                source=row.source,
+                fields=row.fields,
+                additional_fields=row.additional_fields,
+                document_outcome=document_outcome,
+            ),
         }
     )
 
