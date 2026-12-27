@@ -3,7 +3,8 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Document, DocumentPage, InvoiceSegment, ProcessingJob
+from app.models import Document, DocumentPage, InvoiceExtraction, InvoiceSegment, ProcessingJob
+from app.services.jobs import retry_document
 from app.workers.extraction import run_extraction
 
 
@@ -337,3 +338,75 @@ def test_database_segmentation_failure_rolls_back_automatic_delete(runtime, monk
         assert document.error == "Segmentation failed; retry available"
         assert session.get(ProcessingJob, job).status == "completed"
     assert "IntegrityError" in caplog.text
+
+
+def test_retry_after_segmentation_failure_replaces_segments_and_requeues_extraction(
+    runtime, monkeypatch
+):
+    engine, config, _client = runtime
+    doc, job, token = seed(engine, texts=["Invoice\nInvoice Number: A"])
+    page_calls = install_text(monkeypatch, ["Invoice\nInvoice Number: A"])
+    drafts = [
+        {
+            "segment_index": 1,
+            "page_start": 1,
+            "page_end": 1,
+            "status": "confirmed",
+            "confidence": "high",
+            "reasons": ["header_and_number_found"],
+            "invoice_number_hint": "A",
+        }
+    ]
+    segment_calls = {"n": 0}
+
+    def segment(*_args):
+        segment_calls["n"] += 1
+        if segment_calls["n"] == 1:
+            raise ValueError("synthetic failure")
+        return drafts
+
+    monkeypatch.setattr("app.workers.extraction.segment_pages", segment)
+    run_extraction(engine, config, job, token)
+    with Session(engine) as session, session.begin():
+        old_segment = InvoiceSegment(
+            document_id=doc,
+            segment_index=1,
+            page_start=1,
+            page_end=1,
+            status="confirmed",
+            confidence="high",
+            reasons=["header_and_number_found"],
+            source="automatic",
+        )
+        session.add(old_segment)
+        session.flush()
+        old_id = old_segment.id
+        old_extraction = InvoiceExtraction(
+            segment_id=old_id,
+            record_index=0,
+            status="completed",
+            model="fake",
+            prompt_version="test",
+            fields={"x": "y"},
+        )
+        session.add(old_extraction)
+        session.flush()
+        old_extraction_id = old_extraction.id
+    retry = retry_document(engine, config, doc)
+    run_extraction(engine, config, retry.id, retry.rq_job_id)
+    with Session(engine) as session:
+        segments = list(
+            session.scalars(select(InvoiceSegment).where(InvoiceSegment.document_id == doc))
+        )
+        records = list(
+            session.scalars(
+                select(InvoiceExtraction)
+                .join(InvoiceSegment)
+                .where(InvoiceSegment.document_id == doc)
+            )
+        )
+        assert page_calls["n"] == 1
+        assert len(segments) == 1 and segments[0].id != old_id
+        assert session.get(InvoiceExtraction, old_extraction_id) is None
+        assert records and all(record.segment_id == segments[0].id for record in records)
+        assert all(record.status == "pending" for record in records)

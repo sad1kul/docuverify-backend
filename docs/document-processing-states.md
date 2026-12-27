@@ -49,6 +49,10 @@ segmentation transaction preserves existing segments and extraction records, and
 extraction job. Retrying a document with completed page extraction resumes at segmentation without
 rerunning OCR or provider extraction.
 
+Retrying a failed document resumes at segmentation without re-OCRing completed pages. A successful
+retry replaces automatic segments, discards extractions tied to those segments, and reruns field
+extraction, which may incur provider cost; manual segments and user-edited extractions are preserved.
+
 Invoice extraction records use four statuses: `pending` is non-terminal; `completed` is success;
 `failed` and `skipped` are terminal failures. `failed` stores one of the existing error codes;
 `skipped` is used for deterministic cases such as `segment_too_large` and `too_many_records`.
