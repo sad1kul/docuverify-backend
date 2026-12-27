@@ -264,3 +264,12 @@ Stage 2 adds read-only, computed suggestions for ISO currency codes, unambiguous
 Applying a suggestion refetches the extraction and checks the current field value before using the existing single-field PATCH path. A simultaneous edit between that refetch and PATCH is not prevented.
 
 Checks run: backend Ruff check and format check; 290 unit tests; one isolated PostgreSQL PATCH round trip (1 passed); frontend lint, typecheck, and 61 tests (all passed).
+
+## Stage 3: On-Demand AI Suggestions
+
+- **On-demand design:** `POST /api/v1/extractions/{extraction_id}/ai-suggestions` runs only when explicitly triggered by the user. It is disabled by default (`AI_SUGGESTIONS_ENABLED=false`) and returns suggestions in the response body only.
+- **No persistence:** No database migrations, new tables, or stored AI outputs were added. Results live strictly in frontend component state and clear on navigation or reload.
+- **Validation and evidence rules:** Document text is sent inside delimited untrusted blocks with an instruction to ignore embedded instructions. Every returned item is validated against a strict JSON schema, allowed `field_key` values (standard PATCH-writable fields plus existing `additional_fields` keys), PATCH value validators, whitespace-normalized presence of `evidence` in the extraction text, non-equality with the current value, max one item per field, and a hard item cap (10). Invalid items are dropped silently and counted in `dropped_count`. Prompts, document text, and model outputs are never logged.
+- **Precedence over rules:** Any field covered by a deterministic Stage 2 suggestion or warning is dropped from AI results. For records with `source="manual"`, items are returned with `applicable: false` (read-only, no Apply button).
+- **In-memory cooldown limitation:** Concurrent-call rejection and the 30-second per-extraction cooldown are held in process memory (`threading.Lock`, `_in_flight`, `_last_call`). They do not coordinate across multiple worker processes or survive restarts.
+- **Testing:** All automated tests run with `GROQ_API_KEY` unset and a fake provider transport; zero real provider calls are made during development or tests.
