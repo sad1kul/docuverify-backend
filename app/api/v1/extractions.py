@@ -11,8 +11,9 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import and_, exists, func, select
 from sqlalchemy.orm import Session
 
-from app.models import Document, InvoiceExtraction, InvoiceSegment, ValidationIssue
+from app.models import Document, DocumentPage, InvoiceExtraction, InvoiceSegment, ValidationIssue
 from app.schemas.extractions import (
+    AiSuggestionsResponse,
     DocumentExtractionList,
     ExtractionDetail,
     ExtractionList,
@@ -22,6 +23,7 @@ from app.schemas.extractions import (
     SegmentResponse,
 )
 from app.services.additional_fields import AdditionalFieldError, apply_additional_fields_patch
+from app.services.ai_suggestions import generate_ai_suggestions
 from app.services.field_jobs import retry_field_extraction
 from app.services.storage import IngestionError
 from app.services.structured_extraction import normalize_invoice_number, normalize_supplier
@@ -286,6 +288,53 @@ def patch_extraction(extraction_id: UUID, body: PatchBody, request: Request):
         apply_manual_patch(session, extraction, patch, additional_fields)
     with Session(request.app.state.document_engine) as session:
         return _detail(session, _extraction(session, extraction_id))
+
+
+@router.post(
+    "/extractions/{extraction_id}/ai-suggestions",
+    response_model=AiSuggestionsResponse,
+)
+def post_ai_suggestions(extraction_id: UUID, request: Request):
+    with Session(request.app.state.document_engine) as session:
+        row = _extraction(session, extraction_id)
+        segment = session.get(InvoiceSegment, row.segment_id)
+        document_outcome = (
+            session.scalar(
+                select(Document.processing_outcome).where(Document.id == segment.document_id)
+            )
+            if segment is not None
+            else None
+        )
+        document_text = ""
+        if segment is not None:
+            pages = session.scalars(
+                select(DocumentPage)
+                .where(
+                    DocumentPage.document_id == segment.document_id,
+                    DocumentPage.page_number >= segment.page_start,
+                    DocumentPage.page_number <= segment.page_end,
+                )
+                .order_by(DocumentPage.page_number)
+            )
+            document_text = "\n".join(page.text or "" for page in pages)
+        fields = dict(row.fields or {})
+        additional_fields = dict(row.additional_fields or {})
+        status = row.status
+        source = row.source
+
+    transport = getattr(request.app.state, "ai_suggestions_transport", None)
+    result = generate_ai_suggestions(
+        config=request.app.state.settings,
+        extraction_id=extraction_id,
+        status=status,
+        source=source,
+        fields=fields,
+        additional_fields=additional_fields,
+        document_text=document_text,
+        document_outcome=document_outcome,
+        transport=transport,
+    )
+    return AiSuggestionsResponse.model_validate(result)
 
 
 @router.post(

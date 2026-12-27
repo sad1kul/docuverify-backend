@@ -78,6 +78,7 @@ class Settings(BaseSettings):
     groq_model: str = "openai/gpt-oss-120b"
     llm_request_timeout_seconds: int = Field(default=45, gt=0)
     llm_max_retries: int = Field(default=3, ge=0, le=5)
+    ai_suggestions_enabled: bool = False
 
     @model_validator(mode="after")
     def heartbeat_window(self):
