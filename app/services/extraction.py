@@ -101,11 +101,18 @@ def extract_page(path: Path, file_type: str, page_number: int, config: Settings)
                     method = "ocr"
                 else:
                     confidence = None
-            elif not text and page.get_contents():
-                # A page with drawing commands but no readable text needs review.
-                drawings = page.get_drawings()
-                if drawings:
-                    raise IngestionError("unreadable_page")
+            elif not text:
+                # Empty digital text alone is not proof that a content-bearing page is blank.
+                # Render it and require the same positive pixel-level blankness check as OCR.
+                if page.get_contents():
+                    image = render_page_to_image(
+                        page,
+                        config.ocr_render_dpi,
+                        config.ocr_max_image_pixels,
+                        config.ocr_min_dpi,
+                        config.ocr_fallback_dpi,
+                    )
+                    text, confidence = _empty_or_unreadable(image.convert("L"), config)
     else:
         with Image.open(path) as image:
             image.seek(page_number - 1)

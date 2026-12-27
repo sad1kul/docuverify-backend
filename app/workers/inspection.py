@@ -101,6 +101,8 @@ def run_inspection(engine: Engine, config: Settings, job_id: UUID, token: str) -
                 current.page_count = len(names)
                 current.status = "inspected"
                 current.error = None
+                current.active_stage = None
+                current.processing_outcome = None
                 job.status = "completed"
                 job.finished_at = job.heartbeat_at = now()
                 job.error = None
@@ -123,6 +125,7 @@ def run_inspection(engine: Engine, config: Settings, job_id: UUID, token: str) -
                     session.add(extraction)
                     session.flush()
                 current.status = "extracting"
+                current.active_stage = None
                 extraction_id, extraction_token = extraction.id, extraction.rq_job_id
     except LostAttempt:
         logger.info("Inspection attempt superseded")
@@ -140,6 +143,8 @@ def run_inspection(engine: Engine, config: Settings, job_id: UUID, token: str) -
                 return
             job.status = current.status = "failed"
             job.error = current.error = message
+            current.processing_outcome = "failed"
+            current.active_stage = None
             job.finished_at = now()
         logger.warning("Inspection failed (%s)", type(error).__name__)
         return

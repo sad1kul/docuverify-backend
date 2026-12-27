@@ -1,4 +1,4 @@
-.PHONY: setup up down test integration smoke lint format migrate migration-current secrets check
+.PHONY: setup up down test integration smoke lint format migrate migration-current secrets check dev-api dev-worker
 
 setup:
 	uv sync --locked
@@ -50,3 +50,10 @@ secrets:
 	gitleaks dir --redact --no-banner tests
 
 check: lint test secrets
+
+# Local-only API and worker launchers; scripts/run_dev.py validates targets first.
+dev-api:
+	uv run --locked python scripts/run_dev.py api
+
+dev-worker:
+	uv run --locked python scripts/run_dev.py worker

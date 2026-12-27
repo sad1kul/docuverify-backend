@@ -12,6 +12,7 @@ from sqlalchemy import (
     Index,
     Integer,
     Numeric,
+    String,
     Text,
     UniqueConstraint,
     func,
@@ -50,6 +51,15 @@ class Document(Timestamps, Base):
             "'extracted','partially_extracted','validating','review_required','completed','failed')",
             name="ck_documents_status",
         ),
+        CheckConstraint(
+            "processing_outcome IS NULL OR processing_outcome IN "
+            "('extracted','no_invoice_detected','failed','partially_extracted')",
+            name="ck_documents_processing_outcome",
+        ),
+        CheckConstraint(
+            "active_stage IS NULL OR active_stage IN ('inspecting','segmenting','extracting')",
+            name="ck_documents_active_stage",
+        ),
         Index("ix_documents_created_at_id", "created_at", "id"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
@@ -60,6 +70,8 @@ class Document(Timestamps, Base):
     sha256: Mapped[str] = mapped_column(Text)
     storage_path: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(Text, server_default="uploaded")
+    processing_outcome: Mapped[str | None] = mapped_column(Text)
+    active_stage: Mapped[str | None] = mapped_column(Text)
     page_count: Mapped[int | None] = mapped_column(Integer)
     error: Mapped[str | None] = mapped_column(Text)
 
@@ -216,6 +228,7 @@ class InvoiceExtraction(Timestamps, Base):
     error_code: Mapped[str | None] = mapped_column(Text)
     source: Mapped[str] = mapped_column(Text, server_default="llm")
     fields: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    additional_fields: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
     original_fields: Mapped[dict | None] = mapped_column(JSONB)
     model: Mapped[str | None] = mapped_column(Text)
     prompt_version: Mapped[str | None] = mapped_column(Text)
@@ -225,6 +238,17 @@ class InvoiceExtraction(Timestamps, Base):
     invoice_date: Mapped[object | None] = mapped_column(Date)
     currency: Mapped[str | None] = mapped_column(Text)
     total_amount: Mapped[object | None] = mapped_column(Numeric(18, 4))
+
+
+class AdditionalFieldLabel(Base):
+    __tablename__ = "invoice_additional_field_labels"
+    __table_args__ = (
+        CheckConstraint(
+            "key ~ '^[a-z][a-z0-9_]{0,63}$'", name="ck_invoice_additional_field_labels_key"
+        ),
+    )
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    label: Mapped[str] = mapped_column(String(100))
 
 
 class ValidationIssue(Base):

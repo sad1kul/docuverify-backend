@@ -1,5 +1,7 @@
 .env
+.env.test
 .env.*
+!.env.test.example
 !.env*.example
 .venv/
 __pycache__/
@@ -17,3 +19,6 @@ htmlcov/
 *.key
 dump.rdb
 var/documents/
+.env.dev
+var/dev-documents/
+var/smoke/

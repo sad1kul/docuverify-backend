@@ -1,4 +1,5 @@
 from app.models.documents import (
+    AdditionalFieldLabel,
     Document,
     DocumentPage,
     InvoiceExtraction,
@@ -8,6 +9,7 @@ from app.models.documents import (
 )
 
 __all__ = [
+    "AdditionalFieldLabel",
     "Document",
     "DocumentPage",
     "InvoiceExtraction",

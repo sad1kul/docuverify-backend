@@ -7,7 +7,7 @@ from redis.exceptions import RedisError
 from rq import Queue
 from rq.exceptions import DuplicateJobError
 from rq.utils import utcparse
-from sqlalchemy import Engine, delete, func, select, update
+from sqlalchemy import Engine, delete, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -108,6 +108,10 @@ def recover_job(engine: Engine, config: Settings, job_id: UUID, cutoff: datetime
             return None
         heartbeat = job.heartbeat_at or job.started_at or job.created_at
         if job.status == "running" and heartbeat > cutoff:
+            if job.job_type == "field_extraction":
+                from app.services.field_records import reconcile_field_extractions
+
+                reconcile_field_extractions(session, document.id)
             return None
         if job.job_type == "field_extraction" and job.status == "running":
             job.attempts = min(job.max_attempts, job.attempts + 1)
@@ -136,6 +140,8 @@ def recover_job(engine: Engine, config: Settings, job_id: UUID, cutoff: datetime
             if job.job_type != "field_extraction":
                 document.status = "failed"
                 document.error = job.error
+                document.processing_outcome = "failed"
+                document.active_stage = None
             job.finished_at = now()
             if job.job_type == "extraction":
                 session.execute(
@@ -146,30 +152,34 @@ def recover_job(engine: Engine, config: Settings, job_id: UUID, cutoff: datetime
                     )
                     .values(status="failed", error="Extraction job attempt limit exhausted")
                 )
-                counts = dict(
-                    session.execute(
-                        select(DocumentPage.status, func.count())
-                        .where(DocumentPage.document_id == document.id)
-                        .group_by(DocumentPage.status)
-                    ).all()
-                )
-                extracted = counts.get("extracted", 0)
-                failed = counts.get("failed", 0)
-                document.status = (
-                    "extracted" if not failed else "partially_extracted" if extracted else "failed"
-                )
-                document.error = None if not failed else "Some pages could not be extracted"
+                document.status = "failed"
+                document.error = job.error
+                document.processing_outcome = "failed"
+                document.active_stage = None
+            elif job.job_type == "field_extraction":
+                from app.services.field_records import reconcile_field_extractions
+
+                reconcile_field_extractions(session, document.id)
             return None
         if job.status == "running" or not job.rq_job_id:
             job.rq_job_id = new_token(config)
             job.status = "queued"
             if job.job_type != "field_extraction":
                 document.status = "queued" if job.job_type == "inspection" else "extracting"
+                document.processing_outcome = None
+                document.active_stage = None
             job.heartbeat_at = None
             job.finished_at = None
             job.error = None
             if job.job_type != "field_extraction":
                 document.error = None
+            else:
+                document.active_stage = "extracting"
+                document.processing_outcome = None
+        if job.job_type == "field_extraction":
+            from app.services.field_records import reconcile_field_extractions
+
+            reconcile_field_extractions(session, document.id)
         return job.rq_job_id
 
 
@@ -265,6 +275,8 @@ def retry_document(engine: Engine, config: Settings, document_id: UUID):
             and (job.heartbeat_at or job.started_at or job.created_at) > cutoff
         ):
             raise IngestionError("Processing is still running", 409)
+        document.processing_outcome = None
+        document.active_stage = None
         if job.status in {"failed", "running"}:
             job.attempts = 0
             job.rq_job_id = new_token(config)
@@ -305,6 +317,42 @@ def retry_document(engine: Engine, config: Settings, document_id: UUID):
         return session.get(ProcessingJob, job.id)
 
 
+def rescan_document(engine: Engine, config: Settings, document_id: UUID):
+    """Queue a deliberate full inspection and extraction pass under the document lock."""
+    with Session(engine, expire_on_commit=False) as session, session.begin():
+        document = session.scalar(
+            select(Document).where(Document.id == document_id).with_for_update()
+        )
+        if document is None:
+            raise IngestionError("Document not found", 404)
+        active = session.scalar(
+            select(ProcessingJob.id)
+            .where(
+                ProcessingJob.document_id == document_id,
+                ProcessingJob.job_type.in_(["inspection", "extraction", "field_extraction"]),
+                ProcessingJob.status.in_(["queued", "running"]),
+            )
+            .limit(1)
+        )
+        if active is not None:
+            raise IngestionError("Processing is already in progress", 409)
+        job = ProcessingJob(
+            document_id=document_id,
+            job_type="inspection",
+            max_attempts=config.max_job_attempts,
+            rq_job_id=new_token(config),
+        )
+        session.add(job)
+        session.flush()
+        document.status = "queued"
+        document.processing_outcome = None
+        document.active_stage = None
+        document.error = None
+    dispatch(engine, config, job.id, job.rq_job_id)
+    with Session(engine) as session:
+        return session.get(ProcessingJob, job.id)
+
+
 def claim(engine: Engine, job_id: UUID, token: str):
     with Session(engine, expire_on_commit=False) as session, session.begin():
         document, job = locked_job(session, job_id)
@@ -313,6 +361,8 @@ def claim(engine: Engine, job_id: UUID, token: str):
         if job.attempts >= job.max_attempts:
             job.status = document.status = "failed"
             job.error = document.error = "Inspection attempt limit exhausted"
+            document.processing_outcome = "failed"
+            document.active_stage = None
             job.finished_at = now()
             return None
         job.status = "running"
@@ -323,6 +373,8 @@ def claim(engine: Engine, job_id: UUID, token: str):
         job.pages_total = None
         job.error = None
         document.status = "inspecting"
+        document.processing_outcome = None
+        document.active_stage = "inspecting"
         document.page_count = None
         document.error = None
         session.execute(delete(DocumentPage).where(DocumentPage.document_id == document.id))

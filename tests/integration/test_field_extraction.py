@@ -24,14 +24,18 @@ from app.services.validation import (
 )
 
 
-def make_document(engine, text):
+def make_document(engine, text, file_type="pdf"):
+    # These fixtures represent confirmed invoices; keep an explicit header signal so the
+    # current segmenter does not correctly classify them as no-invoice fallback documents.
+    if file_type == "pdf" and not text.startswith("Invoice\n"):
+        text = f"Invoice\n{text}"
     with engine.begin() as conn:
         document_id = conn.scalar(
             insert(Document)
             .values(
                 original_filename="invoice.pdf",
-                file_type="pdf",
-                mime_type="application/pdf",
+                file_type=file_type,
+                mime_type="text/csv" if file_type == "csv" else "application/pdf",
                 size_bytes=100,
                 sha256=uuid4().hex * 2,
                 storage_path=f"ab/{uuid4().hex}.pdf",
@@ -65,6 +69,96 @@ def make_document(engine, text):
         return document_id, segment_id
 
 
+@pytest.mark.parametrize("has_success", [False, True])
+def test_exhausted_field_job_fails_pending_rows_and_aggregates_document(runtime, has_success):
+    from app.services.jobs import now, recover_job
+
+    engine, config, _client = runtime
+    document_id, segment_id = make_document(engine, "Invoice No 1001")
+    with Session(engine) as session, session.begin():
+        document = session.get(Document, document_id)
+        document.processing_outcome = None
+        document.active_stage = "extracting"
+        token = f"{config.rq_queue}-{uuid4().hex}"
+        job = ProcessingJob(
+            document_id=document_id,
+            job_type="field_extraction",
+            status="running",
+            attempts=config.max_job_attempts - 1,
+            max_attempts=config.max_job_attempts,
+            rq_job_id=token,
+            heartbeat_at=now() - timedelta(seconds=config.stale_job_seconds + 1),
+        )
+        session.add(job)
+        if has_success:
+            session.add(
+                InvoiceExtraction(
+                    segment_id=segment_id,
+                    record_index=0,
+                    source="manual",
+                    status="completed",
+                    review_status="valid",
+                )
+            )
+            session.add(
+                InvoiceExtraction(
+                    segment_id=segment_id,
+                    record_index=1,
+                    source="llm",
+                    status="pending",
+                )
+            )
+        else:
+            session.add(
+                InvoiceExtraction(
+                    segment_id=segment_id,
+                    record_index=0,
+                    source="llm",
+                    status="pending",
+                )
+            )
+            session.add(
+                InvoiceExtraction(
+                    segment_id=segment_id,
+                    record_index=1,
+                    source="llm",
+                    status="skipped",
+                    error_code="too_many_records",
+                )
+            )
+        session.flush()
+        job_id = job.id
+
+    assert (
+        recover_job(engine, config, job_id, now() - timedelta(seconds=config.stale_job_seconds))
+        is None
+    )
+    with Session(engine) as session:
+        document = session.get(Document, document_id)
+        job = session.get(ProcessingJob, job_id)
+        rows = list(
+            session.scalars(
+                select(InvoiceExtraction)
+                .join(InvoiceSegment)
+                .where(InvoiceSegment.document_id == document_id)
+                .order_by(InvoiceExtraction.record_index)
+            )
+        )
+    assert job.status == "failed"
+    assert (document.status, document.processing_outcome, document.active_stage) == (
+        ("partially_extracted", "partially_extracted", None)
+        if has_success
+        else ("failed", "failed", None)
+    )
+    failed_rows = [row for row in rows if row.status == "failed"]
+    assert len(failed_rows) == 1
+    assert failed_rows[0].error_code == "llm_unavailable"
+    if has_success:
+        assert rows[0].status == "completed"
+    else:
+        assert rows[1].status == "skipped" and rows[1].error_code == "too_many_records"
+
+
 def fake_output():
     def value(item, snippet):
         return {"value": item, "evidence_page": 1 if item is not None else None, "snippet": snippet}
@@ -84,7 +178,98 @@ def fake_output():
         "total": value("115.00", "Total 115.00"),
         "currency": value("USD", "Currency USD"),
         "line_items": [],
+        "additional_fields": [],
     }
+
+
+def test_unknown_additional_field_label_is_stable_across_invoice_records(runtime):
+    engine, _config, _client = runtime
+    extraction_ids = []
+    for index, label in enumerate(("Department ID", "Department-ID")):
+        _document_id, segment_id = make_document(engine, f"{label}: D-{index}")
+        with engine.begin() as conn:
+            extraction_id = conn.scalar(
+                insert(InvoiceExtraction)
+                .values(segment_id=segment_id, record_index=0)
+                .returning(InvoiceExtraction.id)
+            )
+        key = "department_id"
+        fields = {
+            "invoice_number": f"{index + 1}",
+            "supplier_name": "Example Ltd",
+            "invoice_date": None,
+            "total": None,
+            "currency": None,
+            "additional_fields": {
+                key: {
+                    "label": label,
+                    "original_labels": [label],
+                    "values": [
+                        {
+                            "value": f"D-{index}",
+                            "page": 1,
+                            "evidence": f"{label}: D-{index}",
+                            "confidence": 0.8,
+                            "status": "found",
+                        }
+                    ],
+                }
+            },
+        }
+        with Session(engine) as session, session.begin():
+            assert persist_completed_llm_row(session, extraction_id, fields, [], "fake", "test-v1")
+        extraction_ids.append(extraction_id)
+    with engine.connect() as conn:
+        rows = conn.execute(
+            select(InvoiceExtraction.additional_fields)
+            .where(InvoiceExtraction.id.in_(extraction_ids))
+            .order_by(InvoiceExtraction.created_at, InvoiceExtraction.id)
+        ).all()
+    assert all(row.additional_fields["department_id"]["label"] == "Department ID" for row in rows)
+    assert [row.additional_fields["department_id"]["original_labels"][0] for row in rows] == [
+        "Department ID",
+        "Department-ID",
+    ]
+
+
+def test_conflicting_additional_field_requires_review(runtime):
+    engine, _config, _client = runtime
+    _document_id, segment_id = make_document(engine, "Due date: 2026-07-10; Due date: 2026-07-12")
+    with engine.begin() as conn:
+        extraction_id = conn.scalar(
+            insert(InvoiceExtraction)
+            .values(segment_id=segment_id, record_index=0)
+            .returning(InvoiceExtraction.id)
+        )
+    fields = {
+        "invoice_number": "8001",
+        "supplier_name": "Example Ltd",
+        "additional_fields": {
+            "due_date": {
+                "label": "Due date",
+                "original_labels": ["Due date"],
+                "values": [
+                    {
+                        "value": "2026-07-10",
+                        "page": 1,
+                        "evidence": "Due date: 2026-07-10; Due date: 2026-07-12",
+                        "confidence": 0.6,
+                        "status": "conflicting",
+                    }
+                ],
+            }
+        },
+    }
+    with Session(engine) as session, session.begin():
+        assert persist_completed_llm_row(session, extraction_id, fields, [], "fake", "test-v1")
+    with engine.connect() as conn:
+        row = conn.execute(
+            select(InvoiceExtraction.review_status, InvoiceExtraction.additional_fields).where(
+                InvoiceExtraction.id == extraction_id
+            )
+        ).one()
+    assert row.review_status == "needs_review"
+    assert row.additional_fields["due_date"]["values"][0]["status"] == "conflicting"
 
 
 def create_duplicate_group(
@@ -153,7 +338,7 @@ def duplicate_pairs(engine, ids):
 
 
 def make_resegment_duplicate_pair(engine, config):
-    text = "Invoice No 1001 Supplier Acme Ltd Total 10.00 Currency USD"
+    text = "Invoice\nInvoice No 1001 Supplier Acme Ltd Total 10.00 Currency USD"
     document_id, source_segment = make_document(engine, text)
     _, peer_segment = make_document(engine, text)
     token = f"{config.rq_queue}-{uuid4().hex}"
@@ -338,6 +523,7 @@ def test_field_worker_initializes_extracts_validates_and_finishes(runtime, monke
         assert row.prompt_version == "invoice-v1" and row.review_status == "valid"
         assert row.fields["invoice_date"] == {"iso": "2026-05-05", "original": "05/05/2026"}
         assert job.status == "completed" and document.status == "extracted"
+        assert document.processing_outcome == "extracted" and document.active_stage is None
 
 
 def test_manual_retry_resets_only_failed_llm_rows(runtime, monkeypatch):
@@ -424,7 +610,7 @@ def test_field_record_error_finishes_job_without_changing_document(runtime, monk
     from app.workers.fields import run_field_extraction
 
     engine, config, _client = runtime
-    private_text = "Invoice No 1001 synthetic-private-document-marker"
+    private_text = "Invoice\nInvoice No 1001 synthetic-private-document-marker"
     document_id, segment_id = make_document(engine, private_text)
     token = f"{config.rq_queue}-{uuid4().hex}"
     with engine.begin() as conn:
@@ -448,7 +634,8 @@ def test_field_record_error_finishes_job_without_changing_document(runtime, monk
         ).one()
         segment = conn.execute(select(InvoiceSegment).where(InvoiceSegment.id == segment_id)).one()
         assert record.status == "failed" and record.error_code == "llm_unavailable"
-        assert job.status == "completed" and document.status == "extracted"
+        assert job.status == "completed" and document.status == "failed"
+        assert document.processing_outcome == "failed" and document.active_stage is None
         assert page.text == private_text and segment.id == segment_id
     assert private_text not in caplog.text
 
@@ -674,7 +861,8 @@ def test_unexpected_worker_failure_is_failed_only_after_recovery_budget(runtime,
     with engine.connect() as conn:
         job = conn.execute(select(ProcessingJob).where(ProcessingJob.id == job_id)).one()
         document = conn.execute(select(Document).where(Document.id == document_id)).one()
-    assert job.status == "failed" and document.status == "extracted"
+    assert job.status == "failed" and document.status == "failed"
+    assert document.processing_outcome == "failed" and document.active_stage is None
 
 
 def test_record_cap_creates_one_skipped_record(runtime):
@@ -684,9 +872,7 @@ def test_record_cap_creates_one_skipped_record(runtime):
     csv_text = "Invoice No,Supplier,Total\n" + "".join(
         f"{number},Acme Ltd,10.00\n" for number in range(501)
     )
-    document_id, segment_id = make_document(engine, csv_text)
-    with engine.begin() as conn:
-        conn.execute(update(Document).where(Document.id == document_id).values(file_type="csv"))
+    document_id, segment_id = make_document(engine, csv_text, file_type="csv")
     with Session(engine) as session, session.begin():
         assert initialize_records(session, document_id) is False
     with engine.connect() as conn:
@@ -749,14 +935,9 @@ def test_ledger_rows_use_chunk_ordinals_and_stable_record_indexes(runtime, monke
     csv_text = "Invoice No,Supplier,Total,Currency,Date\n" + "".join(
         f"{1000 + index},Supplier {index},10.00,USD,05/05/2026\n" for index in range(26)
     )
-    document_id, segment_id = make_document(engine, csv_text)
+    document_id, segment_id = make_document(engine, csv_text, file_type="csv")
     token = f"{config.rq_queue}-{uuid4().hex}"
     with engine.begin() as conn:
-        conn.execute(
-            update(Document)
-            .where(Document.id == document_id)
-            .values(file_type="csv", mime_type="text/csv")
-        )
         job_id = conn.scalar(
             insert(ProcessingJob)
             .values(document_id=document_id, job_type="field_extraction", rq_job_id=token)
@@ -792,6 +973,7 @@ def test_ledger_rows_use_chunk_ordinals_and_stable_record_indexes(runtime, monke
                 "total": cell(total, row_text),
                 "currency": cell(currency, row_text),
                 "line_items": [],
+                "additional_fields": [],
             }
         return rows
 
@@ -1051,6 +1233,8 @@ def test_successful_segmentation_dispatches_field_job_after_commit(runtime, monk
                 )
             )
         assert document.status == "extracted"
+        assert document.processing_outcome is None
+        assert document.active_stage == "extracting"
         assert job.status == "queued" and pending == 1
         dispatched.append((field_job_id, token))
 
@@ -1128,10 +1312,13 @@ def test_segmentation_failure_and_zero_segments_create_no_field_job(runtime, mon
                 if preserved_id
                 else None
             )
-        assert document.status == "extracted"
+        assert document.status == ("extracted" if zero_records else "failed")
+        assert document.processing_outcome == ("no_invoice_detected" if zero_records else "failed")
+        assert document.active_stage is None
         assert field_jobs == 0
         assert segments == (0 if zero_records else 1)
         if not zero_records:
+            assert document.error == "Segmentation failed; retry available"
             assert preserved.fields["invoice_number"] == "preserve-1001"
         assert dispatches == []
 
@@ -1370,7 +1557,7 @@ def test_resegmentation_repairs_orphan_duplicate_when_only_skipped_rows_remain(
     from app.workers.extraction import _finish_or_continue
 
     engine, config, _client = runtime
-    text = "Invoice No 1001 Supplier Acme Ltd Total 10.00 Currency USD"
+    text = "Invoice\nInvoice No 1001 Supplier Acme Ltd Total 10.00 Currency USD"
     with engine.begin() as conn:
         document_id = conn.scalar(
             insert(Document)

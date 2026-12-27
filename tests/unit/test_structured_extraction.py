@@ -1,3 +1,5 @@
+import io
+import logging
 from decimal import Decimal
 from urllib.error import HTTPError
 
@@ -6,8 +8,10 @@ from pydantic import SecretStr
 
 from app.core.config import Settings
 from app.services.structured_extraction import (
+    OUTPUT_SCHEMA,
     ModelFailure,
     _parse_date,
+    _transport,
     model_response,
     parse_decimal,
     send_pages,
@@ -17,6 +21,14 @@ from app.services.structured_extraction import (
 
 def item(value, snippet, page=1, **extra):
     return {"value": value, "evidence_page": page, "snippet": snippet, **extra}
+
+
+def test_settings_default_groq_model_without_environment_file():
+    config = Settings(
+        _env_file=None,
+        database_url=SecretStr("postgresql://example.invalid/db"),
+    )
+    assert config.groq_model == "openai/gpt-oss-120b"
 
 
 def output(**overrides):
@@ -30,9 +42,234 @@ def output(**overrides):
         "total": item("115.00", "Total 115.00"),
         "currency": item("USD", "Currency USD"),
         "line_items": [],
+        "additional_fields": [],
     }
     fields.update(overrides)
     return fields
+
+
+def additional(
+    label, value, evidence, *, original_label=None, page=1, confidence=0.8, status="found"
+):
+    return {
+        "label": label,
+        "original_label": original_label or label,
+        "value": value,
+        "page": page,
+        "evidence": evidence,
+        "confidence": confidence,
+        "status": status,
+    }
+
+
+def test_additional_fields_schema_is_strict_and_every_property_is_required():
+    assert "additional_fields" in OUTPUT_SCHEMA["required"]
+    schema = OUTPUT_SCHEMA["properties"]["additional_fields"]
+    item = schema["items"]
+    assert item["additionalProperties"] is False
+    assert set(item["required"]) == {
+        "label",
+        "original_label",
+        "value",
+        "page",
+        "evidence",
+        "confidence",
+        "status",
+    }
+    assert item["properties"]["status"]["enum"] == ["found", "uncertain"]
+    assert item["properties"]["value"]["type"] == ["string", "number", "null"]
+
+
+def test_additional_field_aliases_merge_and_exact_duplicates_collapse():
+    response = output(
+        additional_fields=[
+            additional("PO Number", "PO-45", "PO Number: PO-45", original_label="PO Number"),
+            additional(
+                "Purchase Order", "PO-45", "Purchase Order: PO-45", original_label="Purchase Order"
+            ),
+        ]
+    )
+    result, _issues, _review, _key = validate_response(
+        response,
+        [{"page_number": 1, "text": "PO Number: PO-45\nPurchase Order: PO-45"}],
+        False,
+    )
+    field = result["additional_fields"]["purchase_order_number"]
+    assert field["label"] == "Purchase order number"
+    assert field["original_labels"] == ["PO Number", "Purchase Order"]
+    assert len(field["values"]) == 1
+
+
+def test_additional_fields_preserve_multiple_values_without_inventing_conflict():
+    result, _issues, _review, _key = validate_response(
+        output(
+            additional_fields=[
+                additional("Payment reference", "REF-1", "Payment reference: REF-1"),
+                additional("Payment reference", "REF-2", "Payment reference: REF-2"),
+            ]
+        ),
+        [{"page_number": 1, "text": "Payment reference: REF-1\nPayment reference: REF-2"}],
+        False,
+    )
+    values = result["additional_fields"]["payment_reference"]["values"]
+    assert [item["value"] for item in values] == ["REF-1", "REF-2"]
+    assert [item["status"] for item in values] == ["found", "found"]
+
+
+def test_additional_field_uncertain_and_all_explicit_conflicting_values_are_preserved():
+    result, issues, _review, _key = validate_response(
+        output(
+            additional_fields=[
+                additional(
+                    "Account number", None, None, page=None, confidence=None, status="uncertain"
+                ),
+                additional(
+                    "Due date",
+                    "2026-07-10",
+                    "Due date: 2026-07-10\nDue date: 2026-07-12",
+                ),
+            ]
+        ),
+        [{"page_number": 1, "text": "Due date: 2026-07-10\nDue date: 2026-07-12"}],
+        False,
+    )
+    assert result["additional_fields"]["account_number"]["values"][0]["status"] == "uncertain"
+    due_values = result["additional_fields"]["due_date"]["values"]
+    assert [(value["value"], value["status"]) for value in due_values] == [
+        ("2026-07-10", "conflicting"),
+        ("2026-07-12", "conflicting"),
+    ]
+    assert any(issue.field == "additional_fields[0]" for issue in issues)
+
+
+def test_additional_found_null_is_normalized_to_uncertain():
+    result, issues, _review, _key = validate_response(
+        output(
+            additional_fields=[additional("Account number", None, None, page=None, confidence=None)]
+        ),
+        [{"page_number": 1, "text": "Account number: unreadable"}],
+        False,
+    )
+    value = result["additional_fields"]["account_number"]["values"][0]
+    assert value["status"] == "uncertain" and value["value"] is None
+    assert any(issue.field == "additional_fields[0]" for issue in issues)
+
+
+def test_failed_additional_field_grounding_keeps_item_uncertain_with_null_value():
+    result, issues, _review, _key = validate_response(
+        output(additional_fields=[additional("PO Number", "PO-45", "PO Number: PO-45")]),
+        [
+            {
+                "page_number": 1,
+                "text": (
+                    "Invoice No 1001\nDate 5 Mar 2026\nSupplier Acme Ltd\nSubtotal 100.00\n"
+                    "Tax 15.00\nTotal 115.00\nCurrency USD\nPO Number: PO-46"
+                ),
+            }
+        ],
+        False,
+    )
+    values = result["additional_fields"]["purchase_order_number"]["values"]
+    assert len(values) == 1
+    assert values[0]["value"] is None and values[0]["status"] == "uncertain"
+    grounding = next(issue for issue in issues if issue.code == "value_not_found_in_text")
+    assert grounding.severity == "warning"
+    assert grounding.field == "additional_fields[0]"
+    assert grounding.detail == {"additional_field_key": "purchase_order_number"}
+    assert grounding.detail["additional_field_key"] in result["additional_fields"]
+    other = next(issue for issue in issues if issue.code == "missing_customer_name")
+    assert (other.severity, other.field, other.detail) == ("warning", "customer_name", {})
+
+
+def test_additional_grounding_issue_key_matches_merged_stored_key():
+    result, issues, _review, _key = validate_response(
+        output(
+            additional_fields=[
+                additional("PO Number", "PO-45", "PO Number: PO-45"),
+                additional("Purchase Order", "PO-46", "Purchase Order: PO-46"),
+            ]
+        ),
+        [
+            {
+                "page_number": 1,
+                "text": (
+                    "Invoice No 1001\nDate 5 Mar 2026\nSupplier Acme Ltd\nSubtotal 100.00\n"
+                    "Tax 15.00\nTotal 115.00\nCurrency USD\nPurchase Order: PO-46"
+                ),
+            }
+        ],
+        False,
+    )
+    stored = result["additional_fields"]
+    grounding = next(issue for issue in issues if issue.code == "value_not_found_in_text")
+    assert grounding.field == "additional_fields[0]"
+    assert grounding.detail == {"additional_field_key": "purchase_order_number"}
+    assert grounding.detail["additional_field_key"] in stored
+    assert [value["value"] for value in stored["purchase_order_number"]["values"]] == [
+        None,
+        "PO-46",
+    ]
+
+
+def test_additional_fields_unknown_slug_fallback_and_numeric_value():
+    result, _issues, _review, _key = validate_response(
+        output(additional_fields=[additional("發票號碼", 12.5, "發票號碼: 12.5")]),
+        [{"page_number": 1, "text": "發票號碼: 12.5"}],
+        False,
+    )
+    key = next(iter(result["additional_fields"]))
+    assert key.startswith("field_")
+    assert result["additional_fields"][key]["values"][0]["value"] == 12.5
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {
+            "label": "PO",
+            "original_label": "PO",
+            "value": "1",
+            "page": 0,
+            "evidence": "PO: 1",
+            "confidence": None,
+            "status": "found",
+        },
+        {
+            "label": "PO",
+            "original_label": "PO",
+            "value": [],
+            "page": 1,
+            "evidence": "PO: 1",
+            "confidence": None,
+            "status": "found",
+        },
+        {
+            "label": "PO",
+            "original_label": "PO",
+            "value": "1",
+            "page": 1,
+            "evidence": "x" * 501,
+            "confidence": None,
+            "status": "found",
+        },
+        {
+            "label": "PO",
+            "original_label": "PO",
+            "value": "1",
+            "page": 1,
+            "evidence": "PO: 1",
+            "confidence": 1.1,
+            "status": "found",
+        },
+    ],
+)
+def test_invalid_additional_field_limits_fail_extraction(field):
+    with pytest.raises(ModelFailure, match="llm_invalid_response"):
+        validate_response(
+            output(additional_fields=[field]),
+            [{"page_number": 1, "text": "PO: 1"}],
+            False,
+        )
 
 
 @pytest.mark.parametrize(
@@ -625,3 +862,56 @@ def test_invalid_json_is_structural_and_missing_key_is_unavailable():
     with pytest.raises(ModelFailure) as failure:
         model_response(without_key, [{"text": "synthetic"}])
     assert failure.value.code == "llm_unavailable"
+
+
+def test_transport_sets_application_user_agent_and_keeps_authorization(monkeypatch):
+    config = Settings(
+        _env_file=None,
+        database_url=SecretStr("postgresql://example.invalid/db"),
+        groq_api_key=SecretStr("synthetic-test-key"),
+    )
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        captured["request"] = request
+        captured["timeout"] = timeout
+        return io.BytesIO(b"{}")
+
+    monkeypatch.setattr("app.services.structured_extraction.urlopen", fake_urlopen)
+    assert _transport(config, {"test": "payload"}) == {}
+
+    request = captured["request"]
+    user_agent = request.get_header("User-agent")
+    assert user_agent == "DocuVerify/1.0"
+    assert not user_agent.startswith("Python-urllib/")
+    assert request.get_header("Authorization") == "Bearer synthetic-test-key"
+
+
+def test_http_error_logs_only_status_code(monkeypatch, caplog):
+    config = Settings(
+        _env_file=None,
+        database_url=SecretStr("postgresql://example.invalid/db"),
+        groq_api_key=SecretStr("synthetic-key-sentinel"),
+        llm_max_retries=0,
+    )
+    document_text = "PRIVATE_DOCUMENT_SENTINEL"
+    response_body = "PRIVATE_RESPONSE_BODY_SENTINEL"
+
+    def fail_request(_request, timeout):
+        raise HTTPError(
+            "https://groq.test",
+            403,
+            "forbidden",
+            {},
+            io.BytesIO(response_body.encode()),
+        )
+
+    monkeypatch.setattr("app.services.structured_extraction.urlopen", fail_request)
+    with caplog.at_level(logging.WARNING, logger="app.services.structured_extraction"):
+        with pytest.raises(ModelFailure) as failure:
+            model_response(config, [{"text": document_text}])
+
+    assert failure.value.code == "llm_unavailable"
+    assert [record.getMessage() for record in caplog.records] == ["Groq request failed status=403"]
+    for private_value in ("synthetic-key-sentinel", document_text, response_body):
+        assert private_value not in caplog.text

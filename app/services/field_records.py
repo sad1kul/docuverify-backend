@@ -1,10 +1,10 @@
 """Idempotent initialization and deterministic row writes for field extraction."""
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from app.models import Document, DocumentPage, InvoiceExtraction, InvoiceSegment
+from app.models import Document, DocumentPage, InvoiceExtraction, InvoiceSegment, ProcessingJob
 from app.services.records import MAX_RECORDS_PER_SEGMENT, plan_records
 from app.services.structured_extraction import ModelFailure
 
@@ -101,3 +101,97 @@ def reset_failed_llm_records(session: Session, document_id) -> int:
         .values(status="pending", error_code=None, review_status="needs_review")
     )
     return result.rowcount
+
+
+def aggregate_field_record_statuses(
+    document, status_counts: dict[str, int], active_jobs: int
+) -> bool:
+    """Apply document outcomes only when field records exist and no sibling job is active."""
+    total = sum(status_counts.values())
+    if total == 0:
+        return False
+    if active_jobs or status_counts.get("pending", 0):
+        document.active_stage = "extracting"
+        document.processing_outcome = None
+        return False
+
+    completed = status_counts.get("completed", 0)
+    failures = status_counts.get("failed", 0) + status_counts.get("skipped", 0)
+    if completed == total:
+        document.status = "extracted"
+        document.processing_outcome = "extracted"
+        document.error = None
+    elif completed:
+        document.status = "partially_extracted"
+        document.processing_outcome = "partially_extracted"
+        document.error = "Some invoice records could not be extracted"
+    elif failures == total:
+        document.status = "failed"
+        document.processing_outcome = "failed"
+        document.error = "Invoice field extraction failed"
+    else:
+        # Database constraints currently make this unreachable; avoid inventing a terminal result.
+        document.active_stage = "extracting"
+        document.processing_outcome = None
+        return False
+    document.active_stage = None
+    return True
+
+
+def reconcile_field_extractions(session: Session, document_id) -> bool:
+    """Reconcile terminal record results while the caller holds the document transaction."""
+    document = session.scalar(select(Document).where(Document.id == document_id).with_for_update())
+    if document is None:
+        return False
+    status_counts = dict(
+        session.execute(
+            select(InvoiceExtraction.status, func.count())
+            .join(InvoiceSegment, InvoiceExtraction.segment_id == InvoiceSegment.id)
+            .where(InvoiceSegment.document_id == document_id)
+            .group_by(InvoiceExtraction.status)
+        ).all()
+    )
+    active_jobs = (
+        session.scalar(
+            select(func.count())
+            .select_from(ProcessingJob)
+            .where(
+                ProcessingJob.document_id == document_id,
+                ProcessingJob.job_type == "field_extraction",
+                ProcessingJob.status.in_(["queued", "running"]),
+            )
+        )
+        or 0
+    )
+    if active_jobs:
+        if status_counts:
+            return aggregate_field_record_statuses(document, status_counts, active_jobs)
+        document.active_stage = "extracting"
+        return False
+    if not status_counts:
+        # In particular, preserve no_invoice_detected for documents with no invoice records.
+        document.active_stage = None
+        return False
+
+    if status_counts.get("pending", 0):
+        # No worker remains to claim these rows. Close them through the same persisted failure
+        # contract used for provider failures, then aggregate the now-terminal record set.
+        session.execute(
+            update(InvoiceExtraction)
+            .where(
+                InvoiceExtraction.segment_id == InvoiceSegment.id,
+                InvoiceSegment.document_id == document_id,
+                InvoiceExtraction.source == "llm",
+                InvoiceExtraction.status == "pending",
+            )
+            .values(status="failed", error_code="llm_unavailable", review_status="needs_review")
+        )
+        status_counts = dict(
+            session.execute(
+                select(InvoiceExtraction.status, func.count())
+                .join(InvoiceSegment, InvoiceExtraction.segment_id == InvoiceSegment.id)
+                .where(InvoiceSegment.document_id == document_id)
+                .group_by(InvoiceExtraction.status)
+            ).all()
+        )
+    return aggregate_field_record_statuses(document, status_counts, 0)

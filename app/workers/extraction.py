@@ -4,7 +4,7 @@ import logging
 import time
 from uuid import UUID
 
-from sqlalchemy import Engine, create_engine, delete, func, select
+from sqlalchemy import Engine, create_engine, delete, func, select, update
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
@@ -16,7 +16,7 @@ from app.models import (
     ProcessingJob,
 )
 from app.services.extraction import extract_page
-from app.services.field_records import initialize_records
+from app.services.field_records import initialize_records, reconcile_field_extractions
 from app.services.jobs import dispatch, locked_job, new_token, now
 from app.services.ocr import OcrTimeout, OcrUnavailable
 from app.services.segmentation import TEXT_WINDOW_CHARS, segment_pages, window_text
@@ -31,6 +31,24 @@ DETERMINISTIC = {
     "unreadable_page",
     "invalid_csv",
 }
+
+
+def _pages_verified(page_count: int | None, statuses: dict[str, int]) -> bool:
+    succeeded = statuses.get("extracted", 0)
+    failed = statuses.get("failed", 0)
+    pending = statuses.get("pending", 0)
+    extracting = statuses.get("extracting", 0)
+    unexpected = set(statuses) - {"pending", "extracting", "extracted", "failed"}
+    return (
+        page_count is not None
+        and page_count > 0
+        and succeeded == page_count
+        and failed == 0
+        and pending == 0
+        and extracting == 0
+        and not unexpected
+        and sum(statuses.values()) == page_count
+    )
 
 
 def _claim_job(engine: Engine, job_id: UUID, token: str):
@@ -51,6 +69,8 @@ def _claim_job(engine: Engine, job_id: UUID, token: str):
         job.status = "running"
         job.started_at = job.heartbeat_at = now()
         document.status = "extracting"
+        document.processing_outcome = None
+        document.active_stage = "extracting"
         job.pages_total = document.page_count
         pages = list(
             session.scalars(
@@ -129,8 +149,23 @@ def _save_page(engine, job_id, token, attempt, page_id, result=None, error=None)
 
 
 def _finish_or_continue(engine, config, job_id, token, attempt):
+    # Persist stage changes before segmentation so clients can observe the actual work.
+    with Session(engine) as session, session.begin():
+        document, job = locked_job(session, job_id)
+        require_attempt(job, token, attempt)
+        statuses = dict(
+            session.execute(
+                select(DocumentPage.status, func.count())
+                .where(DocumentPage.document_id == document.id)
+                .group_by(DocumentPage.status)
+            ).all()
+        )
+        if _pages_verified(document.page_count, statuses):
+            document.active_stage = "segmenting"
+
     followup = None
     segmentation_replaced = False
+    segmentation_failed = False
     with Session(engine) as session, session.begin():
         document, job = locked_job(session, job_id)
         require_attempt(job, token, attempt)
@@ -142,21 +177,40 @@ def _finish_or_continue(engine, config, job_id, token, attempt):
             ).all()
         )
         pending = statuses.get("pending", 0)
+        failed = statuses.get("failed", 0)
+        succeeded = statuses.get("extracted", 0)
+        all_pages_verified = _pages_verified(document.page_count, statuses)
         if pending:
             job.status = "queued"
             job.rq_job_id = new_token(config)
             job.heartbeat_at = now()
+            document.active_stage = None
+            document.processing_outcome = None
             next_token = job.rq_job_id
         else:
-            succeeded = statuses.get("extracted", 0)
-            failed = statuses.get("failed", 0)
-            document.status = (
-                "extracted" if not failed else "partially_extracted" if succeeded else "failed"
-            )
-            document.error = None if not failed else "Some pages could not be extracted"
             job.status = "completed"
             job.finished_at = job.heartbeat_at = now()
-            if not failed:
+            document.active_stage = None
+            if not all_pages_verified:
+                document.status = "partially_extracted" if succeeded else "failed"
+                document.processing_outcome = "partially_extracted" if succeeded else "failed"
+                document.error = (
+                    "Some pages could not be extracted"
+                    if failed or succeeded
+                    else "Page extraction did not complete"
+                )
+                if statuses.get("extracting", 0):
+                    session.execute(
+                        update(DocumentPage)
+                        .where(
+                            DocumentPage.document_id == document.id,
+                            DocumentPage.status == "extracting",
+                        )
+                        .values(status="failed", error="Page extraction did not complete")
+                    )
+            else:
+                document.status = "extracted"
+                document.processing_outcome = "extracted"
                 try:
                     with session.begin_nested():
                         rewrote_segments = False
@@ -179,6 +233,7 @@ def _finish_or_continue(engine, config, job_id, token, attempt):
                         )
                         if manual_segment or manual_extraction:
                             logger.info("Segmentation skipped to preserve manual corrections")
+                            no_invoice_detected = False
                         else:
                             rows = session.execute(
                                 select(
@@ -198,6 +253,12 @@ def _finish_or_continue(engine, config, job_id, token, attempt):
                                 for n, length, head, tail in rows
                             ]
                             drafts = segment_pages(pages, document.file_type)
+                            no_invoice_detected = not drafts or (
+                                len(drafts) == 1
+                                and "no_invoice_header_found" in drafts[0]["reasons"]
+                                and set(drafts[0]["reasons"])
+                                <= {"no_invoice_header_found", "blank_page_attached"}
+                            )
                             session.execute(
                                 delete(InvoiceSegment).where(
                                     InvoiceSegment.document_id == document.id,
@@ -207,11 +268,14 @@ def _finish_or_continue(engine, config, job_id, token, attempt):
                             for draft in drafts:
                                 session.add(InvoiceSegment(document_id=document.id, **draft))
                             rewrote_segments = True
-                        if session.scalar(
+                        if no_invoice_detected:
+                            document.processing_outcome = "no_invoice_detected"
+                        elif session.scalar(
                             select(InvoiceSegment.id)
                             .where(InvoiceSegment.document_id == document.id)
                             .limit(1)
-                        ) and initialize_records(session, document.id):
+                        ):
+                            pending_records = initialize_records(session, document.id)
                             active = session.scalar(
                                 select(ProcessingJob.id)
                                 .where(
@@ -221,20 +285,32 @@ def _finish_or_continue(engine, config, job_id, token, attempt):
                                 )
                                 .limit(1)
                             )
-                            if not active:
-                                field_job = ProcessingJob(
-                                    document_id=document.id,
-                                    job_type="field_extraction",
-                                    max_attempts=config.max_job_attempts,
-                                    rq_job_id=new_token(config),
-                                )
-                                session.add(field_job)
-                                session.flush()
-                                followup = (field_job.id, field_job.rq_job_id)
+                            if pending_records:
+                                document.active_stage = "extracting"
+                                document.processing_outcome = None
+                                if not active:
+                                    field_job = ProcessingJob(
+                                        document_id=document.id,
+                                        job_type="field_extraction",
+                                        max_attempts=config.max_job_attempts,
+                                        rq_job_id=new_token(config),
+                                    )
+                                    session.add(field_job)
+                                    session.flush()
+                                    followup = (field_job.id, field_job.rq_job_id)
+                            else:
+                                reconcile_field_extractions(session, document.id)
                     if rewrote_segments:
                         segmentation_replaced = True
                 except Exception as error:
+                    segmentation_failed = True
+                    document.status = "failed"
+                    document.processing_outcome = "failed"
+                    document.error = "Segmentation failed; retry available"
+                    document.active_stage = None
                     logger.warning("Segmentation failed (error_type=%s)", type(error).__name__)
+            if all_pages_verified and not segmentation_failed:
+                document.error = None
             next_token = None
     if followup:
         dispatch(engine, config, *followup)
@@ -283,6 +359,8 @@ def run_extraction(engine: Engine, config: Settings, job_id: UUID, token: str):
                         job.error = "ocr_engine_unavailable"
                         job.finished_at = job.heartbeat_at = now()
                         document.status = "failed"
+                        document.processing_outcome = "failed"
+                        document.active_stage = None
                         document.error = "ocr_engine_unavailable"
                     return
                 except (IngestionError, ValueError, OcrTimeout) as error:
