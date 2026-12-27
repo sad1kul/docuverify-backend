@@ -304,6 +304,7 @@ def _finish_or_continue(engine, config, job_id, token, attempt):
                         segmentation_replaced = True
                 except Exception as error:
                     segmentation_failed = True
+                    document.status = "failed"
                     document.processing_outcome = "failed"
                     document.error = "Segmentation failed; retry available"
                     document.active_stage = None

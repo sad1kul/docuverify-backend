@@ -1318,6 +1318,7 @@ def test_segmentation_failure_and_zero_segments_create_no_field_job(runtime, mon
         assert field_jobs == 0
         assert segments == (0 if zero_records else 1)
         if not zero_records:
+            assert document.error == "Segmentation failed; retry available"
             assert preserved.fields["invoice_number"] == "preserve-1001"
         assert dispatches == []
 

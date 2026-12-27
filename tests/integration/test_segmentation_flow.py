@@ -258,7 +258,7 @@ def test_manual_segment_survives_rerun(runtime, monkeypatch):
         ) == manual_values
 
 
-def test_forced_segmentation_error_keeps_extracted(runtime, monkeypatch, caplog):
+def test_forced_segmentation_error_marks_failed(runtime, monkeypatch, caplog):
     engine, config, _ = runtime
     doc, job, token = seed(engine, texts=["Invoice\nInvoice Number: A"])
     install_text(monkeypatch, ["Invoice\nInvoice Number: A"])
@@ -269,8 +269,9 @@ def test_forced_segmentation_error_keeps_extracted(runtime, monkeypatch, caplog)
     run_extraction(engine, config, job, token)
     with Session(engine) as session:
         document = session.get(Document, doc)
-        assert document.status == "extracted"
+        assert document.status == "failed"
         assert document.processing_outcome == "failed" and document.active_stage is None
+        assert document.error == "Segmentation failed; retry available"
         assert (
             list(session.scalars(select(InvoiceSegment).where(InvoiceSegment.document_id == doc)))
             == []
@@ -331,7 +332,8 @@ def test_database_segmentation_failure_rolls_back_automatic_delete(runtime, monk
         )
         assert after == before
         document = session.get(Document, doc)
-        assert document.status == "extracted"
+        assert document.status == "failed"
         assert document.processing_outcome == "failed" and document.active_stage is None
+        assert document.error == "Segmentation failed; retry available"
         assert session.get(ProcessingJob, job).status == "completed"
     assert "IntegrityError" in caplog.text

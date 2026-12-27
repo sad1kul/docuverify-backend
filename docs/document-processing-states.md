@@ -43,6 +43,12 @@ not queue wait time. A stale executing job is requeued while attempts remain; at
 it becomes failed and clears the active stage. Queued jobs remain queued, including jobs waiting in
 an RQ backlog. This uses the existing worker and does not add a daemon.
 
+A segmentation exception sets both `status` and `processing_outcome` to `failed`, clears
+`active_stage`, and keeps the retryable error `Segmentation failed; retry available`. The failed
+segmentation transaction preserves existing segments and extraction records, and creates no field
+extraction job. Retrying a document with completed page extraction resumes at segmentation without
+rerunning OCR or provider extraction.
+
 Invoice extraction records use four statuses: `pending` is non-terminal; `completed` is success;
 `failed` and `skipped` are terminal failures. `failed` stores one of the existing error codes;
 `skipped` is used for deterministic cases such as `segment_too_large` and `too_many_records`.
