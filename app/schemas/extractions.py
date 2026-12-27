@@ -30,6 +30,15 @@ class IssueResponse(BaseModel):
     created_at: datetime
 
 
+class SuggestionResponse(BaseModel):
+    rule_id: str
+    field_key: str
+    current_value: Any
+    proposed_value: Any
+    reason: str
+    kind: str
+
+
 class ExtractionResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
@@ -64,6 +73,7 @@ class DocumentExtractionList(ExtractionList):
 
 class ExtractionDetail(ExtractionResponse):
     issues: list[IssueResponse]
+    suggestions: list[SuggestionResponse] = []
 
 
 class PatchResponse(ExtractionDetail):
