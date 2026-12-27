@@ -242,3 +242,17 @@ check made no external provider calls. During an earlier interrupted local
 worker start, the worker picked up three existing jobs; whether that run made
 provider calls is unknown. No claim is made here that a video verified stage
 progression or HTTP 409 behavior.
+
+## Stage 1 test runs and retry semantics
+
+- Earlier run before the dedicated test-environment guard: 89 passed, 6 failed (database timeouts).
+- A run that failed at setup (3 failed, 92 errors) because TEST_EXPECTED_HOST was unset; no database was reached, so it says nothing about the code.
+- An interrupted run stopped at 39 of 95 tests: 38 passed, 1 failed (segmentation-status mismatch fixed by commit bda5016), 56 not run.
+- After the fix, the three targeted segmentation tests passed against the Neon testing branch.
+- The retry test (commit 1c19c26) passed, run twice, against the Neon testing branch.
+- Full integration run on the committed code: 91 passed, 2 failed, 4 errors in about 59 minutes. Causes: Neon connection timeouts (segmentation rollback test, claiming/heartbeat test, exhausted recovery test, all-formats test) and local Redis not running (2 queue tests).
+- Rerun of those failures: 4 passed; the 2 queue tests errored because Redis was not running.
+- After starting a local Redis container, the 2 queue tests passed (2 passed).
+- Net: every test that failed in the full run passed on a later targeted run. No single uninterrupted full run was green. The failures were environmental, not assertion failures.
+- Retry semantics: retrying a failed document resumes at segmentation; a successful retry replaces automatic segments, discards extractions tied to them, and re-runs field extraction (provider cost applies). Manual segments and user-edited extractions are preserved by the guard at app/workers/extraction.py:197.
+- Commits: guard 9c1d7a5, segmentation fix bda5016, retry test and docs 1c19c26 (backend), bb4ff53 (frontend).
