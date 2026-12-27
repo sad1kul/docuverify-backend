@@ -256,3 +256,11 @@ progression or HTTP 409 behavior.
 - Net: every test that failed in the full run passed on a later targeted run. No single uninterrupted full run was green. The failures were environmental, not assertion failures.
 - Retry semantics: retrying a failed document resumes at segmentation; a successful retry replaces automatic segments, discards extractions tied to them, and re-runs field extraction (provider cost applies). Manual segments and user-edited extractions are preserved by the guard at app/workers/extraction.py:197.
 - Commits: guard 9c1d7a5, segmentation fix bda5016, retry test and docs 1c19c26 (backend), bb4ff53 (frontend).
+
+## Stage 2: deterministic rule-based suggestions
+
+Stage 2 adds read-only, computed suggestions for ISO currency codes, unambiguous dates, and invoice arithmetic. Suggestions are derived from one extraction's standard and additional fields, returned on extraction detail reads, and never persisted. Arithmetic uses an explicit two-decimal currency allowlist: AUD, CAD, CHF, CNY, EUR, GBP, HKD, INR, NZD, SGD, USD, and ZAR; the app had no currency precision table.
+
+Applying a suggestion refetches the extraction and checks the current field value before using the existing single-field PATCH path. A simultaneous edit between that refetch and PATCH is not prevented.
+
+Checks run: backend Ruff check and format check; 290 unit tests; one isolated PostgreSQL PATCH round trip (1 passed); frontend lint, typecheck, and 61 tests (all passed).
